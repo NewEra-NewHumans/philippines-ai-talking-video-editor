@@ -65,6 +65,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       EVENT_NAME: ${{ github.event_name }}
       INPUT_VERSION: ${{ inputs.version }}
       REF_NAME: ${{ github.ref_name }}
