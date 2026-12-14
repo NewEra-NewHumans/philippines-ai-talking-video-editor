@@ -1,0 +1,7 @@
+MediaPipe Tasks Vision (vision_bundle.mjs + WASM) and the selfie_segmenter /
+blaze_face_short_range models are Copyright Google LLC, licensed under the
+Apache License, Version 2.0. Bundled unmodified for fully offline use.
+Fetched at build time by scripts/fetch-assets.mjs
+(@mediapipe/tasks-vision@0.10.14 + official Google model files,
+SHA-256 verified); not committed to Git.
+https://www.apache.org/licenses/LICENSE-2.0

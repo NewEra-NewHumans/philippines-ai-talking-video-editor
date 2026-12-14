@@ -1,0 +1,50 @@
+# dependencies / build output
+node_modules/
+dist/
+release/
+out/
+*.tsbuildinfo
+
+# local models & data (downloaded by the in-app model manager — never commit)
+models/
+data/
+*.bin
+*.tflite.part
+*.part
+
+# python
+.venv/
+.venv-asr/
+__pycache__/
+sidecar/dist/
+build/pyinstaller/
+
+# benchmark raw media / transcripts (Maria's videos — never commit)
+benchmark/
+samples/*.mp4
+samples/*.wav
+*.mp4
+*.mov
+*.wav
+*.mp3
+
+# logs / OS / sync metadata
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.sync/
+*.sync-conflict-*
+.env
+.env.*
+!.env.example
+
+# binary assets fetched/generated at build time (scripts/fetch-assets.mjs)
+# GitHub snapshot push is text-only; CI regenerates these before packaging.
+public/mediapipe/vision_bundle.mjs
+public/mediapipe/wasm/
+public/mediapipe/models/
+build/icon.png
+build/icon.ico
+build/icon.icns
+PUSH-MANIFEST.txt

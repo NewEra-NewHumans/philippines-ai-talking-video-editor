@@ -1,0 +1,5 @@
+# Local ASR sidecar dependencies.
+# Verified 2026-12-14: av>=14 breaks faster-whisper 1.2.1 audio decoding
+# ("open() got an unexpected keyword argument 'metadata_errors'"), so av is pinned.
+faster-whisper>=1.0,<2
+av==12.3.0

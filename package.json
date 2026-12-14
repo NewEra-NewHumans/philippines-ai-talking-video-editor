@@ -1,0 +1,143 @@
+{
+  "build": {
+    "appId": "ph.aitalking.editor",
+    "productName": "菲律宾AI真人口播剪辑",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "electron/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "sidecar",
+        "to": "sidecar",
+        "filter": [
+          "asr_sidecar.py",
+          "requirements.txt"
+        ]
+      },
+      {
+        "from": "sidecar/dist",
+        "to": "sidecar",
+        "filter": [
+          "asr_sidecar",
+          "asr_sidecar.exe"
+        ]
+      },
+      {
+        "from": "node_modules/ffmpeg-static",
+        "to": "ffmpeg",
+        "filter": [
+          "ffmpeg",
+          "ffmpeg.exe",
+          "LICENSE",
+          "ffmpeg.LICENSE",
+          "ffmpeg.README"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true
+    },
+    "nsis": {
+      "artifactName": "菲律宾AI真人口播剪辑-Setup-${version}.exe",
+      "shortcutName": "菲律宾AI真人口播剪辑",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    },
+    "portable": {
+      "artifactName": "菲律宾AI真人口播剪辑-免安装-${version}.exe"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.icns",
+      "category": "public.app-category.video",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "notarize": false
+    },
+    "dmg": {
+      "artifactName": "菲律宾AI真人口播剪辑-${version}-${arch}.dmg",
+      "title": "菲律宾AI真人口播剪辑 ${version}"
+    },
+    "publish": null
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.2.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "description": "菲律宾AI真人口播剪辑 (Philippines AI Talking Video Editor) — local-only AI talking-head video editor for Philippine creators. Models download once to the local machine; no cloud upload by default.",
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "png-to-ico": "^3.0.2",
+    "sharp": "^0.35.6",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.5"
+  },
+  "main": "electron/main.cjs",
+  "name": "philippines-ai-talking-video-editor",
+  "private": true,
+  "scripts": {
+    "prebuild-assets": "node scripts/fetch-assets.mjs",
+    "prebuild": "npm run prebuild-assets",
+    "build": "tsc -b && vite build",
+    "dev": "vite",
+    "dist:win": "electron-builder --win nsis portable --x64",
+    "electron": "electron .",
+    "electron:dev": "vite --port 5173 & electron .",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "dist:win:nsis": "electron-builder --win nsis --x64",
+    "dist:win:portable": "electron-builder --win portable --x64",
+    "dist:mac": "electron-builder --mac dmg zip --arm64 --x64",
+    "dist:mac:dmg": "electron-builder --mac dmg --arm64 --x64",
+    "dist:mac:zip": "electron-builder --mac zip --arm64 --x64",
+    "dist:all": "npm run dist:win && npm run dist:mac",
+    "pack:dir": "electron-builder --dir"
+  },
+  "type": "module",
+  "version": "0.5.0"
+}

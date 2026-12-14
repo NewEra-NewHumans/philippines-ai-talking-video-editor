@@ -1,0 +1,446 @@
+{
+  "sample": "samples/asr-sample-taglish.wav",
+  "synthesis": "Piper TTS en_US-amy-low (English voice reading a Taglish script; edge-tts was unreachable from the dev VM)",
+  "script": "Kumusta kayo, welcome to my channel! Um, today pag-uusapan natin ang, ang sikreto ng mabilis na pag-edit ng video. Sobrang dali lang nito, promise. Kung gusto mong matuto, panoorin mo hanggang dulo.",
+  "command": "python sidecar/asr_sidecar.py --input samples/asr-sample-taglish.wav --model tiny --device cpu --vad --prompt '<Taglish prompt>'",
+  "transcript": {
+    "text": "Kumusta kayo, welcome to my channel! Um, today pag-uusapan natin ang ang sikreto and jimabli's napa get it angi video. Sobrang dali lang nito, promise. Kung gusto mong matuto, panorin mo hanging dulo.",
+    "language": "en",
+    "languageProbability": 0.9654,
+    "duration": 15.264,
+    "segments": [
+      {
+        "start": 0.0,
+        "end": 8.72,
+        "text": "Kumusta kayo, welcome to my channel! Um, today pag-uusapan natin ang ang sikreto and jimabli's napa get it angi video.",
+        "avgLogprob": -0.2916,
+        "noSpeechProb": 0.084,
+        "words": [
+          {
+            "word": "Kumusta",
+            "start": 0.0,
+            "end": 0.56,
+            "probability": 0.0202
+          },
+          {
+            "word": "kayo,",
+            "start": 0.56,
+            "end": 1.16,
+            "probability": 0.4684
+          },
+          {
+            "word": "welcome",
+            "start": 1.48,
+            "end": 1.62,
+            "probability": 0.9135
+          },
+          {
+            "word": "to",
+            "start": 1.62,
+            "end": 1.84,
+            "probability": 0.9965
+          },
+          {
+            "word": "my",
+            "start": 1.84,
+            "end": 2.04,
+            "probability": 0.9936
+          },
+          {
+            "word": "channel!",
+            "start": 2.04,
+            "end": 2.62,
+            "probability": 0.9839
+          },
+          {
+            "word": "Um,",
+            "start": 2.94,
+            "end": 2.98,
+            "probability": 0.6489
+          },
+          {
+            "word": "today",
+            "start": 3.2,
+            "end": 3.48,
+            "probability": 0.9158
+          },
+          {
+            "word": "pag",
+            "start": 3.48,
+            "end": 3.86,
+            "probability": 0.0733
+          },
+          {
+            "word": "-uusapan",
+            "start": 3.86,
+            "end": 4.4,
+            "probability": 0.1663
+          },
+          {
+            "word": "natin",
+            "start": 4.4,
+            "end": 4.84,
+            "probability": 0.1876
+          },
+          {
+            "word": "ang",
+            "start": 4.84,
+            "end": 5.2,
+            "probability": 0.3698
+          },
+          {
+            "word": "ang",
+            "start": 5.2,
+            "end": 5.54,
+            "probability": 0.0325
+          },
+          {
+            "word": "sikreto",
+            "start": 5.54,
+            "end": 6.02,
+            "probability": 0.0941
+          },
+          {
+            "word": "and",
+            "start": 6.02,
+            "end": 6.32,
+            "probability": 0.6129
+          },
+          {
+            "word": "jimabli's",
+            "start": 6.32,
+            "end": 7.06,
+            "probability": 0.511
+          },
+          {
+            "word": "napa",
+            "start": 7.06,
+            "end": 7.28,
+            "probability": 0.3216
+          },
+          {
+            "word": "get",
+            "start": 7.28,
+            "end": 7.62,
+            "probability": 0.3493
+          },
+          {
+            "word": "it",
+            "start": 7.62,
+            "end": 7.9,
+            "probability": 0.7996
+          },
+          {
+            "word": "angi",
+            "start": 7.9,
+            "end": 8.26,
+            "probability": 0.699
+          },
+          {
+            "word": "video.",
+            "start": 8.26,
+            "end": 8.72,
+            "probability": 0.8593
+          }
+        ]
+      },
+      {
+        "start": 9.08,
+        "end": 14.88,
+        "text": "Sobrang dali lang nito, promise. Kung gusto mong matuto, panorin mo hanging dulo.",
+        "avgLogprob": -0.2916,
+        "noSpeechProb": 0.084,
+        "words": [
+          {
+            "word": "Sobrang",
+            "start": 9.08,
+            "end": 9.58,
+            "probability": 0.361
+          },
+          {
+            "word": "dali",
+            "start": 9.58,
+            "end": 9.9,
+            "probability": 0.4106
+          },
+          {
+            "word": "lang",
+            "start": 9.9,
+            "end": 10.26,
+            "probability": 0.5181
+          },
+          {
+            "word": "nito,",
+            "start": 10.26,
+            "end": 10.72,
+            "probability": 0.3868
+          },
+          {
+            "word": "promise.",
+            "start": 11.04,
+            "end": 11.42,
+            "probability": 0.7229
+          },
+          {
+            "word": "Kung",
+            "start": 11.78,
+            "end": 11.92,
+            "probability": 0.0732
+          },
+          {
+            "word": "gusto",
+            "start": 11.92,
+            "end": 12.3,
+            "probability": 0.4104
+          },
+          {
+            "word": "mong",
+            "start": 12.3,
+            "end": 12.64,
+            "probability": 0.5255
+          },
+          {
+            "word": "matuto,",
+            "start": 12.64,
+            "end": 13.18,
+            "probability": 0.1391
+          },
+          {
+            "word": "panorin",
+            "start": 13.5,
+            "end": 14.02,
+            "probability": 0.725
+          },
+          {
+            "word": "mo",
+            "start": 14.02,
+            "end": 14.22,
+            "probability": 0.7937
+          },
+          {
+            "word": "hanging",
+            "start": 14.22,
+            "end": 14.68,
+            "probability": 0.1741
+          },
+          {
+            "word": "dulo.",
+            "start": 14.68,
+            "end": 14.88,
+            "probability": 0.3935
+          }
+        ]
+      }
+    ],
+    "words": [
+      {
+        "word": "Kumusta",
+        "start": 0.0,
+        "end": 0.56,
+        "probability": 0.0202
+      },
+      {
+        "word": "kayo,",
+        "start": 0.56,
+        "end": 1.16,
+        "probability": 0.4684
+      },
+      {
+        "word": "welcome",
+        "start": 1.48,
+        "end": 1.62,
+        "probability": 0.9135
+      },
+      {
+        "word": "to",
+        "start": 1.62,
+        "end": 1.84,
+        "probability": 0.9965
+      },
+      {
+        "word": "my",
+        "start": 1.84,
+        "end": 2.04,
+        "probability": 0.9936
+      },
+      {
+        "word": "channel!",
+        "start": 2.04,
+        "end": 2.62,
+        "probability": 0.9839
+      },
+      {
+        "word": "Um,",
+        "start": 2.94,
+        "end": 2.98,
+        "probability": 0.6489
+      },
+      {
+        "word": "today",
+        "start": 3.2,
+        "end": 3.48,
+        "probability": 0.9158
+      },
+      {
+        "word": "pag",
+        "start": 3.48,
+        "end": 3.86,
+        "probability": 0.0733
+      },
+      {
+        "word": "-uusapan",
+        "start": 3.86,
+        "end": 4.4,
+        "probability": 0.1663
+      },
+      {
+        "word": "natin",
+        "start": 4.4,
+        "end": 4.84,
+        "probability": 0.1876
+      },
+      {
+        "word": "ang",
+        "start": 4.84,
+        "end": 5.2,
+        "probability": 0.3698
+      },
+      {
+        "word": "ang",
+        "start": 5.2,
+        "end": 5.54,
+        "probability": 0.0325
+      },
+      {
+        "word": "sikreto",
+        "start": 5.54,
+        "end": 6.02,
+        "probability": 0.0941
+      },
+      {
+        "word": "and",
+        "start": 6.02,
+        "end": 6.32,
+        "probability": 0.6129
+      },
+      {
+        "word": "jimabli's",
+        "start": 6.32,
+        "end": 7.06,
+        "probability": 0.511
+      },
+      {
+        "word": "napa",
+        "start": 7.06,
+        "end": 7.28,
+        "probability": 0.3216
+      },
+      {
+        "word": "get",
+        "start": 7.28,
+        "end": 7.62,
+        "probability": 0.3493
+      },
+      {
+        "word": "it",
+        "start": 7.62,
+        "end": 7.9,
+        "probability": 0.7996
+      },
+      {
+        "word": "angi",
+        "start": 7.9,
+        "end": 8.26,
+        "probability": 0.699
+      },
+      {
+        "word": "video.",
+        "start": 8.26,
+        "end": 8.72,
+        "probability": 0.8593
+      },
+      {
+        "word": "Sobrang",
+        "start": 9.08,
+        "end": 9.58,
+        "probability": 0.361
+      },
+      {
+        "word": "dali",
+        "start": 9.58,
+        "end": 9.9,
+        "probability": 0.4106
+      },
+      {
+        "word": "lang",
+        "start": 9.9,
+        "end": 10.26,
+        "probability": 0.5181
+      },
+      {
+        "word": "nito,",
+        "start": 10.26,
+        "end": 10.72,
+        "probability": 0.3868
+      },
+      {
+        "word": "promise.",
+        "start": 11.04,
+        "end": 11.42,
+        "probability": 0.7229
+      },
+      {
+        "word": "Kung",
+        "start": 11.78,
+        "end": 11.92,
+        "probability": 0.0732
+      },
+      {
+        "word": "gusto",
+        "start": 11.92,
+        "end": 12.3,
+        "probability": 0.4104
+      },
+      {
+        "word": "mong",
+        "start": 12.3,
+        "end": 12.64,
+        "probability": 0.5255
+      },
+      {
+        "word": "matuto,",
+        "start": 12.64,
+        "end": 13.18,
+        "probability": 0.1391
+      },
+      {
+        "word": "panorin",
+        "start": 13.5,
+        "end": 14.02,
+        "probability": 0.725
+      },
+      {
+        "word": "mo",
+        "start": 14.02,
+        "end": 14.22,
+        "probability": 0.7937
+      },
+      {
+        "word": "hanging",
+        "start": 14.22,
+        "end": 14.68,
+        "probability": 0.1741
+      },
+      {
+        "word": "dulo.",
+        "start": 14.68,
+        "end": 14.88,
+        "probability": 0.3935
+      }
+    ],
+    "provider": "local",
+    "model": "tiny",
+    "device": "cpu",
+    "runtimeSec": 4.01
+  }
+}

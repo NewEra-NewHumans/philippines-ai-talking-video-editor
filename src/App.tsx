@@ -1,0 +1,2008 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { Aspect, Clip, Cue, Keyframe, MediaItem, ProjectMeta, SoundItem, SoundPlacement, StickerItem } from './lib/types';
+import { uid, fmt } from './lib/types';
+import { detectSilence, waveformPeaks, PRESETS, type Segment, type SilenceParams } from './lib/silence';
+import { parseSrt, cuesToSrt } from './lib/srt';
+import { buildFfmpegCommand, heuristicCategory } from './lib/ffmpeg';
+import {
+  LANGUAGE_MODES, LOCAL_MODELS, languageMode, defaultAsrSettings, encodeWav16k,
+  transcribeCloud, desktopBridge, bytesToBase64,
+  type AsrSettings, type Transcript,
+} from './lib/asr';
+import {
+  segmentsToCues, buildSuggestions, protectSentenceEndings,
+  mergeCues, splitCue, offsetCues, type Suggestion,
+} from './lib/transcript';
+import {
+  tFor, loadUiLang, saveUiLang, langModeLabel, langModeNote, presetLabel, presetDesc,
+  transitionLabel, categoryLabel, suggestionKindLabel, suggestionReason,
+  localizeStage, localizeError, type UiLang,
+} from './lib/i18n';
+import {
+  defaultRecipe, coerceRecipe, recipeSilenceParams, applyNaming, parsePresets,
+  serializePresets, upsertPreset, newBatchItem, transitionItem, overallProgress,
+  keptDuration, reportCsv, reportJson, BATCH_PRESETS_KEY, ZOOM_PRESETS,
+  type BatchRecipe, type BatchItemState, type BatchEvent, type NamedPreset, type SilenceMode,
+} from './lib/batch';
+import { probeVideo, decodeAudioFile, exportSegmentsWebM, ExportCancelledError, batchSleep } from './lib/batchExport';
+import {
+  defaultFilter, defaultBeauty, applyFilterPreset, filterCss, beautyCss, beautyActive, fadeAlpha,
+  TEMPLATES, applyTemplate, STICKER_LIBRARY, newSticker, stickerActiveAt, stickerEntrance,
+  type FilterSettings, type BeautySettings,
+} from './lib/effects';
+import {
+  defaultBackground, applyChromaKey, applyMaskAlpha, smoothCenters, reframeKeyframes,
+  createSegmenter, createFaceDetector, type BackgroundSettings, type CenterSample,
+} from './lib/background';
+import { WHISPER_MODELS, formatBytes, defaultLocalOnlySettings } from './lib/localOnly';
+import {
+  defaultAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
+  type AudioFxSettings, type AudioChain,
+} from './lib/audioFx';
+import {
+  defaultQikou, coerceQikou, analyzeQikou, rippleClips, rippleRemapCues, rippleRemapItems,
+  rippleMapTime, type QikouSettings, type QikouAnalysis,
+} from './lib/qikou';
+
+const TRANSITIONS = ['None','Fade','Flash','Zoom','Push','Blur','Spin','Glitch','Wipe','Slide','Cinematic'];
+const SOUND_CATS = ['Funny','Comedy','Surprise','Pop','Whoosh','Transition','Dramatic','Applause','Emotional','Cinematic','Background Music','Notification','Impact','Click','Uncategorized'];
+interface Editable {
+  clips: Clip[]; cues: Cue[]; keyframes: Keyframe[]; placements: SoundPlacement[];
+  aspect: Aspect; subSize: number; subColor: string; subBottom: number; highlight: string;
+  stickers: StickerItem[]; filter: FilterSettings; beauty: BeautySettings;
+  audioFx: AudioFxSettings; background: BackgroundSettings; qikou: QikouSettings;
+  cuesTimeline: boolean; // true after ripple 气口 cut: cue times are timeline times
+}
+const blankEditable = (): Editable => ({
+  clips: [], cues: [], keyframes: [], placements: [], aspect: '9:16', subSize: 30,
+  subColor: '#ffffff', subBottom: 12, highlight: '', stickers: [],
+  filter: defaultFilter(), beauty: defaultBeauty(), audioFx: defaultAudioFx(),
+  background: defaultBackground(),
+  qikou: (() => { try { return coerceQikou(JSON.parse(localStorage.getItem('ph-qikou-defaults') || 'null')); } catch { return defaultQikou(); } })(),
+  cuesTimeline: false,
+});
+function mergeEditable(raw: any): Editable {
+  const b = blankEditable();
+  if (!raw || typeof raw !== 'object') return b;
+  return { ...b, ...raw,
+    filter: { ...b.filter, ...(raw.filter || {}) },
+    beauty: { ...b.beauty, ...(raw.beauty || {}) },
+    audioFx: { ...b.audioFx, ...(raw.audioFx || {}) },
+    background: { ...b.background, ...(raw.background || {}), bgImageUrl: '' },
+    qikou: coerceQikou(raw.qikou),
+    stickers: Array.isArray(raw.stickers) ? raw.stickers : [],
+  };
+}
+
+export default function App() {
+  const [view, setView] = useState<'home'|'editor'|'settings'|'batch'>('home');
+  const [mode, setMode] = useState<'quick'|'pro'>('pro');
+  const [leftTab, setLeftTab] = useState('Media');
+  const [rightTab, setRightTab] = useState('Silence');
+  const [projectName, setProjectName] = useState(() => tFor(loadUiLang())('untitledProject'));
+  const [projectId, setProjectId] = useState(uid());
+  const [createdAt, setCreatedAt] = useState(Date.now());
+  const [ed, setEd] = useState<Editable>(() => { try { const s = localStorage.getItem('ph-autosave'); if (s) return mergeEditable(JSON.parse(s).ed); } catch {} return blankEditable(); });
+  const [source, setSource] = useState<{ url: string; name: string; duration: number; w: number; h: number; thumb: string } | null>(null);
+  const [playhead, setPlayhead] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [selClip, setSelClip] = useState<string | null>(null);
+  const [pxPerSec, setPxPerSec] = useState(36);
+  const [peaks, setPeaks] = useState<number[]>([]);
+  const [sounds, setSounds] = useState<SoundItem[]>([]);
+  const [media, setMedia] = useState<MediaItem[]>([]);
+  const [pipId, setPipId] = useState<string | null>(null);
+  const [silParams, setSilParams] = useState<SilenceParams>({ ...PRESETS.standard });
+  const [silResult, setSilResult] = useState<{ silence: Segment[]; kept: Segment[] } | null>(null);
+  const [skipRemoved, setSkipRemoved] = useState(true);
+  const [busy, setBusy] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [exportPct, setExportPct] = useState(0);
+  const [exportUrl, setExportUrl] = useState('');
+  const [projects, setProjects] = useState<ProjectMeta[]>(() => { try { return JSON.parse(localStorage.getItem('ph-projects') || '[]'); } catch { return []; } });
+  const [asr, setAsr] = useState<AsrSettings>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('ph-asr-settings') || '{}');
+      return { ...defaultAsrSettings(),
+        cloudEndpoint: localStorage.getItem('ph-asr-endpoint') || undefined,
+        cloudKey: localStorage.getItem('ph-asr-key') || undefined, ...saved };
+    } catch { return defaultAsrSettings(); }
+  });
+  const [transcript, setTranscript] = useState<Transcript | null>(null);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [dismissedSug, setDismissedSug] = useState<Set<string>>(new Set());
+  const [asrJob, setAsrJob] = useState<{ running: boolean; stage: string; pct: number; startedAt: number; error: string }>(
+    { running: false, stage: '', pct: 0, startedAt: 0, error: '' });
+  const [asrElapsed, setAsrElapsed] = useState(0);
+  const [asrCheck, setAsrCheck] = useState('');
+  // Local-only deployment: cloud ASR opt-in defaults OFF (persisted locally).
+  const [localOnly, setLocalOnly] = useState(() => {
+    try { return { ...defaultLocalOnlySettings(), ...JSON.parse(localStorage.getItem('ph-local-only') || '{}') }; }
+    catch { return defaultLocalOnlySettings(); }
+  });
+  const [modelsInfo, setModelsInfo] = useState<any>(null);
+  const [modelProgress, setModelProgress] = useState<Record<string, { pct: number; stage: string }>>({});
+  const [appInfo, setAppInfo] = useState<any>(null);
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine);
+  const [reviewOnly, setReviewOnly] = useState(false);
+  const [cueOffset, setCueOffset] = useState(0.2);
+  const [protectEndings, setProtectEndings] = useState(true);
+  const asrAbortRef = useRef<AbortController | null>(null);
+  const asrJobIdRef = useRef('');
+  const desktop = desktopBridge();
+  const [lang, setLangState] = useState<UiLang>(loadUiLang);
+  const t = tFor(lang);
+  function setLang(l: UiLang) { setLangState(l); saveUiLang(l); }
+  useEffect(() => {
+    document.title = `${t('appName')} · ${t('appNameSub')}`;
+    document.documentElement.lang = lang;
+  }, [lang]); // eslint-disable-line react-hooks/exhaustive-deps
+  const langSwitcher = (
+    <select aria-label={t('language')} value={lang} onChange={e => setLang(e.target.value as UiLang)}>
+      <option value="zh-CN">{t('langZh')}</option>
+      <option value="en">{t('langEn')}</option>
+      <option value="fil" disabled>{t('langFilipinoSoon')}</option>
+    </select>
+  );
+  const [notice, setNotice] = useState('');
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const fileRef = useRef<File | null>(null);
+  const samplesRef = useRef<{ samples: Float32Array; sampleRate: number } | null>(null);
+  const clipIdxRef = useRef(0);
+  const undoRef = useRef<Editable[]>([]); const redoRef = useRef<Editable[]>([]);
+  const [, setHistTick] = useState(0);
+  const cancelExportRef = useRef(false);
+  const playedSoundsRef = useRef<Set<string>>(new Set());
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const mediaSrcRef = useRef<MediaElementAudioSourceNode | null>(null);
+
+  const total = useMemo(() => ed.clips.reduce((a, c) => a + (c.out - c.in), 0), [ed.clips]);
+  const clipStarts = useMemo(() => { const arr: number[] = []; let a = 0; for (const c of ed.clips) { arr.push(a); a += c.out - c.in; } return arr; }, [ed.clips]);
+
+  function commit(next: Editable) { undoRef.current.push(JSON.parse(JSON.stringify(ed))); if (undoRef.current.length > 80) undoRef.current.shift(); redoRef.current = []; setEd(next); setHistTick(t => t + 1); }
+  const patch = (p: Partial<Editable>) => commit({ ...ed, ...p });
+  function undo() { const prev = undoRef.current.pop(); if (!prev) return; redoRef.current.push(JSON.parse(JSON.stringify(ed))); setEd(prev); setHistTick(t => t + 1); }
+  function redo() { const nxt = redoRef.current.pop(); if (!nxt) return; undoRef.current.push(JSON.parse(JSON.stringify(ed))); setEd(nxt); setHistTick(t => t + 1); }
+
+  useEffect(() => { localStorage.setItem('ph-asr-settings', JSON.stringify(asr)); }, [asr]);
+  useEffect(() => {
+    localStorage.setItem('ph-local-only', JSON.stringify(localOnly));
+    desktop?.localSettingsSet?.({ ...localOnly, cloudEndpoint: asr.cloudEndpoint });
+    if (!localOnly.cloudOptIn && asr.provider === 'cloud') setAsr(a => ({ ...a, provider: 'local' }));
+  }, [localOnly]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const on = () => setIsOnline(true), off = () => setIsOnline(false);
+    window.addEventListener('online', on); window.addEventListener('offline', off);
+    desktop?.appInfo?.().then(setAppInfo).catch(() => {});
+    desktop?.onModelProgress?.((p: any) => setModelProgress(m => ({ ...m, [p.id]: { pct: p.pct, stage: p.stage } })));
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  async function refreshModels() {
+    if (!desktop?.modelsList) return;
+    try { setModelsInfo(await desktop.modelsList()); } catch { /* desktop only */ }
+  }
+  useEffect(() => { if (view === 'settings') refreshModels(); }, [view]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!asrJob.running) return;
+    const t = setInterval(() => setAsrElapsed(Math.floor((Date.now() - asrJob.startedAt) / 1000)), 500);
+    return () => clearInterval(t);
+  }, [asrJob.running, asrJob.startedAt]);
+  useEffect(() => {
+    desktop?.onAsrProgress?.((p) => {
+      if (p.jobId === asrJobIdRef.current)
+        setAsrJob(j => ({ ...j, stage: p.stage, pct: p.pct }));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // autosave (project JSON only; media files themselves are never modified or copied)
+  useEffect(() => { const t = setTimeout(() => localStorage.setItem('ph-autosave', JSON.stringify({ projectId, projectName, createdAt, ed })), 600); return () => clearTimeout(t); }, [ed, projectName, projectId, createdAt]);
+
+  function timelineToSource(t: number): { idx: number; src: number } {
+    for (let i = 0; i < ed.clips.length; i++) { const c = ed.clips[i], len = c.out - c.in; if (t < clipStarts[i] + len || i === ed.clips.length - 1) return { idx: i, src: c.in + Math.max(0, Math.min(len, t - clipStarts[i])) }; }
+    return { idx: 0, src: 0 };
+  }
+  function seek(t: number) {
+    const clamped = Math.max(0, Math.min(total || 0, t)); setPlayhead(clamped); playedSoundsRef.current.clear();
+    const v = videoRef.current; if (!v || !ed.clips.length) return;
+    const { idx, src } = timelineToSource(clamped); clipIdxRef.current = idx; v.currentTime = src;
+  }
+  function togglePlay() {
+    const v = videoRef.current; if (!v) return;
+    if (playing) { v.pause(); setPlaying(false); }
+    else { if (playhead >= total - 0.05) seek(0); v.play(); setPlaying(true); }
+  }
+  function onTimeUpdate() {
+    const v = videoRef.current; if (!v || !ed.clips.length) return;
+    if (!skipRemoved) { setPlayhead(Math.min(total, v.currentTime)); return; }
+    let idx = clipIdxRef.current; const clip = ed.clips[idx]; if (!clip) return;
+    if (v.currentTime >= clip.out - 0.03) {
+      if (idx + 1 < ed.clips.length) { clipIdxRef.current = idx + 1; v.currentTime = ed.clips[idx + 1].in; }
+      else { v.pause(); setPlaying(false); setPlayhead(total); return; }
+    } else if (v.currentTime < clip.in - 0.5) { /* external seek */ const m = timelineToSource(playhead); clipIdxRef.current = m.idx; }
+    idx = clipIdxRef.current; const c2 = ed.clips[idx];
+    const t = clipStarts[idx] + Math.max(0, v.currentTime - c2.in); setPlayhead(t);
+    // trigger placed sounds
+    for (const p of ed.placements) {
+      if (t >= p.start && t < p.start + 0.35 && !playedSoundsRef.current.has(p.id)) {
+        playedSoundsRef.current.add(p.id);
+        const s = sounds.find(x => x.id === p.soundId); if (s) { const a = new Audio(s.url); a.volume = p.volume * (s.category === 'Background Music' && ed.audioFx.enabled ? duckGain(ed.audioFx.bgmDucking) : 1); a.play().catch(() => {}); }
+      }
+    }
+  }
+
+  async function decodeAudio(file: File) {
+    if (samplesRef.current) return samplesRef.current;
+    const ctx = new AudioContext(); const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+    const ch = buf.getChannelData(0); const data = { samples: new Float32Array(ch), sampleRate: buf.sampleRate };
+    samplesRef.current = data; setPeaks(waveformPeaks(data.samples)); ctx.close(); return data;
+  }
+  function importVideo(file: File, preset?: { clips: Clip[]; cues: Cue[]; aspect: Aspect; subSize: number; subColor: string; subBottom: number }) {
+    fileRef.current = file; samplesRef.current = null; setPeaks([]);
+    const url = URL.createObjectURL(file); const tmp = document.createElement('video');
+    tmp.src = url; tmp.muted = true;
+    tmp.onloadedmetadata = () => {
+      const dur = tmp.duration, w = tmp.videoWidth, h = tmp.videoHeight;
+      tmp.currentTime = Math.min(1, dur / 2);
+      tmp.onseeked = () => {
+        const cv = document.createElement('canvas'); cv.width = 320; cv.height = Math.round(320 * h / Math.max(1, w));
+        cv.getContext('2d')?.drawImage(tmp, 0, 0, cv.width, cv.height);
+        const thumb = cv.toDataURL('image/jpeg', 0.7);
+        setSource({ url, name: file.name, duration: dur, w, h, thumb });
+        setProjectName(file.name.replace(/\.[^.]+$/, ''));
+        // Batch "open in editor" loads the same EDL (kept segments + cues);
+        // a plain import starts from one full-length clip.
+        if (preset && preset.clips.length) patch({ clips: preset.clips, cues: preset.cues, aspect: preset.aspect, subSize: preset.subSize, subColor: preset.subColor, subBottom: preset.subBottom });
+        else patch({ clips: [{ id: uid(), name: file.name, in: 0, out: dur, transition: 'None', transitionDur: 0.4 }] });
+        setPlayhead(0); clipIdxRef.current = 0; setView('editor');
+        decodeAudio(file).catch(() => setNotice(t('waveformFailed')));
+      };
+    };
+  }
+  function newProject(m: 'quick' | 'pro') { setProjectId(uid()); setCreatedAt(Date.now()); setProjectName(t('untitledProject')); setSource(null); fileRef.current = null; samplesRef.current = null; setPeaks([]); commit(blankEditable()); setMode(m); setView('editor'); }
+  function saveProjectMeta() {
+    const meta: ProjectMeta = { id: projectId, name: projectName, createdAt, updatedAt: Date.now(), thumbnail: source?.thumb || '', duration: total };
+    const list = [meta, ...projects.filter(p => p.id !== projectId)]; setProjects(list); localStorage.setItem('ph-projects', JSON.stringify(list));
+    setNotice(t('projectSaved'));
+  }
+  function download(name: string, blob: Blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); }
+
+  const sel = ed.clips.find(c => c.id === selClip) || null;
+  function splitAtPlayhead() {
+    const { idx, src } = timelineToSource(playhead); const c = ed.clips[idx]; if (!c || src <= c.in + 0.05 || src >= c.out - 0.05) { setNotice(t('splitHint')); return; }
+    const a = { ...c, out: src }, b = { ...c, id: uid(), in: src };
+    patch({ clips: [...ed.clips.slice(0, idx), a, b, ...ed.clips.slice(idx + 1)] });
+  }
+  function deleteClip(id: string) { patch({ clips: ed.clips.filter(c => c.id !== id) }); }
+  function moveClip(id: string, dir: number) {
+    const i = ed.clips.findIndex(c => c.id === id), j = i + dir; if (j < 0 || j >= ed.clips.length) return;
+    const arr = [...ed.clips]; [arr[i], arr[j]] = [arr[j], arr[i]]; patch({ clips: arr });
+  }
+  function updateClip(id: string, p: Partial<Clip>) { patch({ clips: ed.clips.map(c => c.id === id ? { ...c, ...p } : c) }); }
+
+  async function analyzeSilence() {
+    if (!fileRef.current) { setNotice(t('importVideoFirst')); return; }
+    setBusy(t('analyzingAudio'));
+    try { const { samples, sampleRate } = await decodeAudio(fileRef.current);
+      let r = detectSilence(samples, sampleRate, silParams);
+      if (protectEndings && transcript) {
+        const silence = protectSentenceEndings(r.silence, transcript.segments, 0.35);
+        const kept: Segment[] = []; let cur = 0; const dur = samples.length / sampleRate;
+        for (const sg of silence) { if (sg.start > cur) kept.push({ start: cur, end: sg.start }); cur = Math.max(cur, sg.end); }
+        if (cur < dur) kept.push({ start: cur, end: dur });
+        r = { silence, kept: kept.filter(k => k.end - k.start > 0.05) };
+      }
+      setSilResult(r);
+      setNotice(t('foundSilences', { n: r.silence.length })); }
+    catch { setNotice(t('analysisFailed')); }
+    setBusy('');
+  }
+  function applySilenceCuts() {
+    if (!silResult) return;
+    const next: Clip[] = [];
+    for (const c of ed.clips) for (const k of silResult.kept) {
+      const a = Math.max(c.in, k.start), b = Math.min(c.out, k.end);
+      if (b - a > 0.08) next.push({ ...c, id: uid(), in: a, out: b });
+    }
+    if (next.length) { patch({ clips: next }); seek(0); setNotice(t('cutsApplied')); }
+  }
+  const savedSec = silResult && source ? Math.max(0, source.duration - silResult.kept.reduce((a, k) => a + k.end - k.start, 0)) : 0;
+
+  function sourceToTimeline(src: number): number | null {
+    for (let i = 0; i < ed.clips.length; i++) {
+      const c = ed.clips[i];
+      if (src >= c.in && src <= c.out) return clipStarts[i] + (src - c.in);
+    }
+    return null;
+  }
+  const sourceTime = ed.clips.length ? timelineToSource(playhead).src : playhead;
+  function addCue() { const st = ed.cuesTimeline ? playhead : sourceTime; patch({ cues: [...ed.cues, { id: uid(), start: st, end: st + 2.5, text: t('newSubtitle') }] }); }
+  // ASR cues carry SOURCE times; manual cues are added at the source playhead too.
+  const cueTime = ed.cuesTimeline ? playhead : sourceTime;
+  const activeCue = ed.cues.find(c => cueTime >= c.start && cueTime <= c.end);
+  function renderActiveCue() {
+    if (!activeCue) return null;
+    if (activeCue.words?.length) {
+      return activeCue.words.map((wd, i) => (
+        <span key={i} className={cueTime >= wd.start && cueTime <= wd.end ? 'kw on' : 'kw'}>{wd.word} </span>
+      ));
+    }
+    return renderCueText(activeCue.text);
+  }
+  function renderCueText(text: string) {
+    if (!ed.highlight) return text;
+    return text.split(new RegExp(`(${ed.highlight.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi')).map((part, i) =>
+      part.toLowerCase() === ed.highlight.toLowerCase() ? <span key={i} className="hl">{part}</span> : part);
+  }
+  function startDictation() {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) { setNotice(t('dictationUnavailable')); return; }
+    const rec = new SR(); rec.lang = asr.languageMode === 'ph-english' ? 'en-PH' : 'tl-PH'; rec.interimResults = false;
+    rec.onresult = (e: any) => { const text = e.results[0][0].transcript;
+      patch({ cues: [...ed.cues, { id: uid(), start: sourceTime, end: sourceTime + 3, text }] }); };
+    rec.onerror = () => setNotice(t('dictationFailed'));
+    rec.start(); setNotice(t('listening'));
+  }
+
+  async function checkLocalAsr() {
+    if (!desktop?.asrCheck) { setAsrCheck(t('localCheckNeedsDesktop')); return; }
+    setAsrCheck(t('checkingPython'));
+    const r = await desktop.asrCheck();
+    setAsrCheck(r.ok
+      ? t('localReady', { python: r.python || '', fw: r.fasterWhisper || '', cuda: r.cudaDevices ?? 0 })
+      : `⚠ ${r.error ? localizeError(t, lang, r.error) : t('localNotReady')}`);
+  }
+
+  function finishTranscript(tr: Transcript) {
+    setTranscript(tr);
+    const cues = segmentsToCues(tr.segments);
+    patch({ cues, cuesTimeline: false });
+    setSuggestions(buildSuggestions(tr, silResult?.silence || []));
+    setDismissedSug(new Set());
+    const low = cues.filter(c => c.lowConfidence).length;
+    setNotice(t('transcriptReady', {
+      seg: tr.segments.length, words: tr.words.length, lang: tr.language || t('unknown'),
+      prob: tr.languageProbability ? ` (${Math.round(tr.languageProbability * 100)}%)` : '',
+      cues: cues.length, low }));
+  }
+
+  async function runTranscription() {
+    if (!fileRef.current) { setNotice(t('importThenTranscribe')); return; }
+    const mode = languageMode(asr.languageMode);
+    const jobId = uid(); asrJobIdRef.current = jobId;
+    setAsrJob({ running: true, stage: t('extractingAudio'), pct: 5, startedAt: Date.now(), error: '' });
+    setAsrElapsed(0);
+    try {
+      if (asr.provider === 'cloud') {
+        const { samples, sampleRate } = await decodeAudio(fileRef.current);
+        const wav = encodeWav16k(samples, sampleRate);
+        const ctrl = new AbortController(); asrAbortRef.current = ctrl;
+        const t = await transcribeCloud({
+          endpoint: asr.cloudEndpoint, apiKey: asr.cloudKey, model: asr.cloudModel,
+          wav, mode, signal: ctrl.signal,
+          onStage: (stage, pct) => setAsrJob(j => ({ ...j, stage, pct })),
+        });
+        finishTranscript(t);
+      } else {
+        if (!desktop?.asrTranscribe) throw new Error(t('localNeedsDesktop'));
+        const filePath = desktop.getPathForFile?.(fileRef.current) || '';
+        let wavBase64: string | undefined;
+        if (!filePath) {
+          const { samples, sampleRate } = await decodeAudio(fileRef.current);
+          wavBase64 = bytesToBase64(encodeWav16k(samples, sampleRate));
+        }
+        setAsrJob(j => ({ ...j, stage: t('startingLocalWhisper', { model: asr.localModel }), pct: 8 }));
+        const r = await desktop.asrTranscribe({
+          jobId, filePath: filePath || undefined, wavBase64,
+          model: asr.localModel, language: mode.whisperLang, prompt: mode.prompt,
+          device: asr.localDevice, vadFilter: asr.vadFilter,
+        });
+        if (!r.ok || !r.transcript) throw new Error(r.error ? localizeError(t, lang, r.error) : t('localTranscribeFailed'));
+        finishTranscript(r.transcript);
+      }
+      setAsrJob(j => ({ ...j, running: false, stage: t('stageDone'), pct: 100 }));
+    } catch (e: any) {
+      const cancelled = e?.name === 'AbortError';
+      setAsrJob(j => ({ ...j, running: false, stage: cancelled ? t('stageCancelled') : t('stageFailed'),
+        error: cancelled ? '' : localizeError(t, lang, String(e?.message || e)) }));
+    }
+  }
+  function cancelTranscription() {
+    asrAbortRef.current?.abort();
+    if (desktop?.asrCancel && asrJobIdRef.current) desktop.asrCancel(asrJobIdRef.current);
+    setAsrJob(j => ({ ...j, running: false, stage: t('stageCancelled') }));
+  }
+
+  function auditionRange(start: number, end: number) {
+    const v = videoRef.current; if (!v) return;
+    v.currentTime = Math.max(0, start - 0.6); v.play(); setPlaying(true);
+    window.setTimeout(() => { if (videoRef.current && videoRef.current.currentTime >= end) { videoRef.current.pause(); setPlaying(false); } },
+      Math.max(400, (end - start + 1.2) * 1000));
+  }
+  function applySuggestionCut(sug: Suggestion) {
+    const next: Clip[] = [];
+    for (const c of ed.clips) {
+      if (sug.end <= c.in || sug.start >= c.out) { next.push(c); continue; }
+      if (sug.start > c.in + 0.05) next.push({ ...c, id: uid(), out: sug.start });
+      if (sug.end < c.out - 0.05) next.push({ ...c, id: uid(), in: sug.end });
+    }
+    if (next.length) patch({ clips: next });
+    setDismissedSug(prev => new Set(prev).add(sug.id));
+    setNotice(t('cutApplied', { kind: suggestionKindLabel(t, sug.kind), text: sug.text }));
+  }
+
+  function importSounds(files: FileList) {
+    Array.from(files).forEach(f => {
+      const url = URL.createObjectURL(f); const a = new Audio(url);
+      a.onloadedmetadata = () => { const h = heuristicCategory(f.name);
+        setSounds(s => [...s, { id: uid(), name: f.name, url, duration: a.duration, format: f.name.split('.').pop()?.toUpperCase() || '', category: h.category, keywords: h.keywords, favorite: false }]); };
+    });
+  }
+  function importMedia(files: FileList) {
+    Array.from(files).forEach(f => { const h = heuristicCategory(f.name);
+      setMedia(m => [...m, { id: uid(), name: f.name, url: URL.createObjectURL(f), kind: f.type.startsWith('video') ? 'video' : 'image', category: h.category, keywords: h.keywords }]); });
+  }
+  function addSoundToTimeline(s: SoundItem) {
+    patch({ placements: [...ed.placements, { id: uid(), soundId: s.id, name: s.name, start: playhead, volume: 0.8, fadeIn: 0.1, fadeOut: 0.2 }] });
+    setNotice(t('soundPlaced', { name: s.name, time: fmt(playhead) }));
+  }
+
+  // keyframe interpolation
+  const transform = useMemo(() => {
+    const kfs = [...ed.keyframes].sort((a, b) => a.time - b.time);
+    if (!kfs.length) return { scale: 1, x: 0, y: 0 };
+    if (playhead <= kfs[0].time) return kfs[0];
+    if (playhead >= kfs[kfs.length - 1].time) return kfs[kfs.length - 1];
+    for (let i = 0; i < kfs.length - 1; i++) { const a = kfs[i], b = kfs[i + 1];
+      if (playhead >= a.time && playhead <= b.time) { const p = (playhead - a.time) / Math.max(0.001, b.time - a.time);
+        const e = p * p * (3 - 2 * p); // smoothstep easing
+        return { scale: a.scale + (b.scale - a.scale) * e, x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e }; } }
+    return { scale: 1, x: 0, y: 0 };
+  }, [ed.keyframes, playhead]);
+  function addKeyframe(scale: number, x = 0, y = 0) {
+    const rest = ed.keyframes.filter(k => Math.abs(k.time - playhead) > 0.05);
+    patch({ keyframes: [...rest, { id: uid(), time: playhead, scale, x, y }] });
+  }
+  // transition preview style near clip start
+  const transitionStyle = useMemo((): React.CSSProperties => {
+    const { idx } = timelineToSource(playhead); const c = ed.clips[idx]; if (!c || c.transition === 'None') return {};
+    const local = playhead - clipStarts[idx]; if (local > c.transitionDur) return {};
+    const p = Math.max(0, local / c.transitionDur);
+    switch (c.transition) {
+      case 'Fade': case 'Cinematic': return { opacity: p };
+      case 'Flash': return { filter: `brightness(${1 + (1 - p) * 2.2})` };
+      case 'Zoom': return { transform: `scale(${1 + (1 - p) * 0.35})` };
+      case 'Blur': return { filter: `blur(${(1 - p) * 14}px)` };
+      case 'Spin': return { transform: `rotate(${(1 - p) * 14}deg) scale(${0.85 + p * 0.15})` };
+      case 'Push': case 'Slide': case 'Wipe': return { transform: `translateX(${(1 - p) * 60}%)` };
+      case 'Glitch': return { transform: `translateX(${(1 - p) * (Math.random() * 18 - 9)}px)`, filter: `hue-rotate(${(1 - p) * 90}deg)` };
+      default: return {};
+    }
+  }, [playhead, ed.clips, clipStarts]);
+
+  async function exportWebM() {
+    const v = videoRef.current; if (!v || !ed.clips.length) return;
+    cancelExportRef.current = false; setExporting(true); setExportPct(0); setExportUrl('');
+    const size = ed.aspect === '9:16' ? [720, 1280] : ed.aspect === '1:1' ? [1080, 1080] : [1280, 720];
+    const cv = document.createElement('canvas'); cv.width = size[0]; cv.height = size[1];
+    const ctx = cv.getContext('2d')!;
+    const stream = cv.captureStream(30);
+    try { // route element audio (through voice-enhance chain when on) into the recording
+      const graph = ensureAudioGraph();
+      if (!graph) throw new Error('no-audio');
+      const dest = graph.ctx.createMediaStreamDestination();
+      if (ed.audioFx.enabled) graph.chain.output.connect(dest);
+      else mediaSrcRef.current!.connect(dest);
+      dest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
+    } catch { setNotice(t('audioCaptureUnavailable')); }
+    const rec = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm', videoBitsPerSecond: 8_000_000 });
+    const chunks: Blob[] = []; rec.ondataavailable = e => chunks.push(e.data);
+    const done = new Promise<Blob>(res => { rec.onstop = () => res(new Blob(chunks, { type: 'video/webm' })); });
+    seek(0); await new Promise(r => setTimeout(r, 250));
+    rec.start(200); v.play(); setPlaying(true);
+    const pip = media.find(m => m.id === pipId && m.kind === 'image');
+    const pipImg = pip ? Object.assign(new Image(), { src: pip.url }) : null;
+    await new Promise<void>(resolve => {
+      const draw = () => {
+        if (cancelExportRef.current || playheadRef.current >= total - 0.05) { resolve(); return; }
+        ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+        const tr = transformRef.current;
+        const curEd = edRef.current;
+        ctx.save();
+        ctx.globalAlpha = fadeAlpha(curEd.filter, playheadRef.current, total);
+        ctx.filter = [filterCss(curEd.filter), beautyCss(curEd.beauty)].filter(Boolean).join(' ') || 'none';
+        if (curEd.background.mode !== 'none') {
+          drawBackgroundFrame(ctx, cv, v);
+        } else {
+          const scale = Math.max(cv.width / v.videoWidth, cv.height / v.videoHeight) * tr.scale;
+          const w = v.videoWidth * scale, h = v.videoHeight * scale;
+          ctx.drawImage(v, (cv.width - w) / 2 + tr.x * 4, (cv.height - h) / 2 + tr.y * 4, w, h);
+          if (beautyActive(curEd.beauty) && curEd.beauty.smoothing > 0) {
+            // skin smoothing: blurred copy blended over the frame
+            ctx.save();
+            ctx.globalAlpha *= curEd.beauty.smoothing * 0.55;
+            ctx.filter = `blur(${2 + curEd.beauty.smoothing * 5}px) brightness(${1 + curEd.beauty.brighten * 0.12})`;
+            ctx.drawImage(v, (cv.width - w) / 2 + tr.x * 4, (cv.height - h) / 2 + tr.y * 4, w, h);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+        if (curEd.filter.vignette > 0) {
+          const grad = ctx.createRadialGradient(cv.width/2, cv.height/2, Math.min(cv.width, cv.height) * 0.35, cv.width/2, cv.height/2, Math.max(cv.width, cv.height) * 0.75);
+          grad.addColorStop(0, 'rgba(0,0,0,0)');
+          grad.addColorStop(1, `rgba(0,0,0,${(curEd.filter.vignette * 0.75).toFixed(2)})`);
+          ctx.fillStyle = grad; ctx.fillRect(0, 0, cv.width, cv.height);
+        }
+        // stickers burned in
+        for (const st of curEd.stickers) {
+          if (!stickerActiveAt(st, playheadRef.current)) continue;
+          const ent = stickerEntrance(st, playheadRef.current);
+          const size = cv.width * 0.14 * st.scale * ent.scaleMul;
+          const x = cv.width * st.x / 100, y = cv.height * (st.y + ent.dyPct) / 100;
+          ctx.save();
+          ctx.globalAlpha = ent.opacity;
+          ctx.translate(x, y); ctx.rotate(st.rotation * Math.PI / 180);
+          if (st.imageUrl) {
+            const img = stickerImagesRef.current.get(st.id);
+            if (img?.complete) ctx.drawImage(img, -size/2, -size/2, size, size);
+          } else {
+            ctx.font = `${size}px 'Segoe UI Emoji',sans-serif`;
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(st.glyph, 0, 0);
+          }
+          ctx.restore();
+        }
+        if (pipImg && pipImg.complete) ctx.drawImage(pipImg, cv.width * 0.64, cv.height * 0.68, cv.width * 0.32, cv.width * 0.32 * 0.75);
+        const cue = cueRef.current;
+        if (cue) { ctx.font = `800 ${Math.round(cv.width * ed.subSize / 700)}px 'Segoe UI',sans-serif`; ctx.textAlign = 'center';
+          ctx.lineWidth = 6; ctx.strokeStyle = '#000'; const y = cv.height * (1 - ed.subBottom / 100);
+          cue.text.split('\n').forEach((line, i) => { ctx.strokeText(line, cv.width / 2, y + i * cv.width * 0.06); ctx.fillStyle = ed.subColor; ctx.fillText(line, cv.width / 2, y + i * cv.width * 0.06); }); }
+        setExportPct(Math.min(100, Math.round(playheadRef.current / Math.max(0.1, total) * 100)));
+        requestAnimationFrame(draw);
+      }; draw();
+    });
+    v.pause(); setPlaying(false); rec.stop();
+    const blob = await done; setExporting(false);
+    if (!cancelExportRef.current) { setExportUrl(URL.createObjectURL(blob)); setExportPct(100); }
+  }
+  const playheadRef = useRef(0); playheadRef.current = playhead;
+  const transformRef = useRef(transform); transformRef.current = transform;
+  const cueRef = useRef(activeCue); cueRef.current = activeCue;
+  const ffmpegCmd = source ? buildFfmpegCommand(source.name, ed.clips, ed.aspect, ed.cues.length ? 'subtitles.srt' : null, 'output.mp4').join(' ') : '';
+
+  /* ================= 气口 / background / effects / audio ================= */
+  const patchQuiet = (p: Partial<Editable>) => setEd(prev => ({ ...prev, ...p }));
+  const [qikouOpen, setQikouOpen] = useState(true);
+  const [qikouAnalysis, setQikouAnalysis] = useState<QikouAnalysis | null>(null);
+  function setQikou(p: Partial<QikouSettings>) {
+    const qikou = coerceQikou({ ...ed.qikou, ...p });
+    patchQuiet({ qikou });
+    // also persist as batch recipe defaults
+    try { localStorage.setItem('ph-qikou-defaults', JSON.stringify(qikou)); } catch { /* quota */ }
+    setQikouAnalysis(null);
+  }
+  async function analyzeQikouRun() {
+    if (!fileRef.current) { setNotice(t('importVideoFirst')); return; }
+    setBusy(t('qikouAnalyzing'));
+    try {
+      const { samples, sampleRate } = await decodeAudio(fileRef.current);
+      const cuesForGaps = ed.cuesTimeline ? [] : ed.cues; // gap sync needs source-time cues
+      const r = analyzeQikou(samples, sampleRate, ed.qikou, cuesForGaps);
+      setQikouAnalysis(r);
+      setSilResult({ silence: r.silence, kept: r.kept });
+      setNotice(r.silence.length
+        ? t('qikouResult', { n: r.silence.length, sec: r.savedSec.toFixed(1), floor: r.noiseFloorDb.toFixed(0), thr: r.thresholdDb.toFixed(0) })
+        : t('qikouNoGaps'));
+    } catch { setNotice(t('analysisFailed')); }
+    setBusy('');
+  }
+  function applyQikou() {
+    const r = qikouAnalysis;
+    if (!r || !r.silence.length) { setNotice(t('qikouNoGaps')); return; }
+    // timeline items (sounds/stickers/keyframes) → source time → ripple time
+    const toSource = (tt: number) => timelineToSource(tt).src;
+    const placements = rippleRemapItems(
+      ed.placements.map(p => ({ ...p, start: toSource(p.start) })), r.kept);
+    const stickers = rippleRemapItems(
+      ed.stickers.map(st => ({ ...st, start: toSource(st.start), end: toSource(st.end) })), r.kept);
+    const keyframes = ed.keyframes.map(k => ({ ...k, time: rippleMapTime(toSource(k.time), r.kept) }));
+    const cues = ed.cuesTimeline ? ed.cues : rippleRemapCues(ed.cues, r.kept);
+    // ONE commit = one undo step for the whole ripple cut
+    commit({ ...ed, clips: rippleClips(ed.clips, r.kept), cues, cuesTimeline: true, placements, stickers, keyframes });
+    seek(0);
+    setNotice(t('qikouApplied'));
+  }
+
+  /* ---- background removal ---- */
+  const [bgStatus, setBgStatus] = useState('');
+  const [reframeStatus, setReframeStatus] = useState('');
+  const [reframeBusy, setReframeBusy] = useState(false);
+  const segmenterRef = useRef<any>(null);
+  const bgCanvasRef = useRef<HTMLCanvasElement>(null);
+  const fgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgImageRef = useRef<HTMLImageElement | null>(null);
+  const edRef = useRef(ed); edRef.current = ed;
+
+  async function enableAiBackground() {
+    if (segmenterRef.current) { patchQuiet({ background: { ...ed.background, mode: 'ai' } }); setBgStatus(t('bgAiReady')); return; }
+    setBgStatus(t('bgAiLoading'));
+    try {
+      segmenterRef.current = await createSegmenter();
+      patchQuiet({ background: { ...edRef.current.background, mode: 'ai' } });
+      setBgStatus(t('bgAiReady'));
+    } catch (e: any) {
+      // honest fallback to chroma key
+      patchQuiet({ background: { ...edRef.current.background, mode: 'chroma' } });
+      setBgStatus(t('bgAiFailed', { msg: String(e?.message || e).slice(0, 120) }));
+    }
+  }
+  function drawCover(ctx: CanvasRenderingContext2D, src: CanvasImageSource,
+    sw: number, sh: number, cw: number, ch: number, zoom = 1) {
+    const scale = Math.max(cw / sw, ch / sh) * zoom;
+    const w = sw * scale, h = sh * scale;
+    ctx.drawImage(src, (cw - w) / 2, (ch - h) / 2, w, h);
+  }
+  /** Composite one background-removed frame onto ctx (preview + export). */
+  function drawBackgroundFrame(ctx: CanvasRenderingContext2D, cv: HTMLCanvasElement, v: HTMLVideoElement) {
+    const bg = edRef.current.background;
+    // replacement layer
+    if (bg.replacement === 'transparent') {
+      const s = 24;
+      for (let y = 0; y < cv.height / s; y++) for (let x = 0; x < cv.width / s; x++) {
+        ctx.fillStyle = (x + y) % 2 ? '#888' : '#ccc';
+        ctx.fillRect(x * s, y * s, s, s);
+      }
+    } else if (bg.replacement === 'color') {
+      ctx.fillStyle = bg.bgColor; ctx.fillRect(0, 0, cv.width, cv.height);
+    } else if (bg.replacement === 'blur') {
+      ctx.save(); ctx.filter = 'blur(18px) brightness(0.9)';
+      drawCover(ctx, v, v.videoWidth, v.videoHeight, cv.width, cv.height, 1.15);
+      ctx.restore();
+    } else if (bg.replacement === 'image' && bgImageRef.current?.complete) {
+      const img = bgImageRef.current;
+      drawCover(ctx, img, img.naturalWidth, img.naturalHeight, cv.width, cv.height);
+    } else {
+      ctx.fillStyle = bg.bgColor; ctx.fillRect(0, 0, cv.width, cv.height);
+    }
+    // foreground with alpha
+    if (!fgCanvasRef.current) fgCanvasRef.current = document.createElement('canvas');
+    const fg = fgCanvasRef.current;
+    const scaleDown = Math.min(1, 720 / cv.width); // pixel work at ≤720 wide
+    fg.width = Math.max(2, Math.round(cv.width * scaleDown));
+    fg.height = Math.max(2, Math.round(cv.height * scaleDown));
+    const fctx = fg.getContext('2d', { willReadFrequently: true })!;
+    fctx.clearRect(0, 0, fg.width, fg.height);
+    drawCover(fctx, v, v.videoWidth, v.videoHeight, fg.width, fg.height, transformRef.current.scale);
+    const img = fctx.getImageData(0, 0, fg.width, fg.height);
+    if (bg.mode === 'ai' && segmenterRef.current) {
+      try {
+        const result = segmenterRef.current.segmentForVideo(v, performance.now());
+        const mask = result?.confidenceMasks?.[0];
+        if (mask) {
+          applyMaskAlpha(img.data, mask.getAsFloat32Array(), mask.width, mask.height, fg.width, fg.height);
+          mask.close?.();
+        }
+        result?.close?.();
+      } catch { /* keep frame; status already shown */ }
+    } else {
+      applyChromaKey(img.data, bg.keyColor, bg.tolerance, bg.feather, bg.spill);
+    }
+    fctx.putImageData(img, 0, 0);
+    ctx.drawImage(fg, 0, 0, cv.width, cv.height);
+  }
+  // preview loop for background removal
+  useEffect(() => {
+    if (ed.background.mode === 'none' || !source || view !== 'editor') return;
+    let raf = 0;
+    const loop = () => {
+      const cv = bgCanvasRef.current, v = videoRef.current;
+      if (cv && v && v.videoWidth) {
+        const [w, h] = edRef.current.aspect === '9:16' ? [405, 720] : edRef.current.aspect === '1:1' ? [640, 640] : [720, 405];
+        if (cv.width !== w) { cv.width = w; cv.height = h; }
+        const ctx = cv.getContext('2d');
+        if (ctx) drawBackgroundFrame(ctx, cv, v);
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    loop();
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ed.background.mode, source, view]);
+
+  async function runAutoReframe() {
+    const v = videoRef.current;
+    if (!v || !source) { setReframeStatus(t('importVideoFirst')); return; }
+    setReframeBusy(true);
+    setReframeStatus(t('bgAiLoading'));
+    try {
+      const detector = await createFaceDetector();
+      const wasPlaying = playing; v.pause(); setPlaying(false);
+      const steps = Math.min(60, Math.max(8, Math.floor(source.duration / 0.75)));
+      const samples: CenterSample[] = [];
+      let faces = 0;
+      for (let i = 0; i <= steps; i++) {
+        const time = source.duration * i / steps;
+        v.currentTime = Math.min(source.duration - 0.05, time);
+        await new Promise(r => { const h = () => { v.removeEventListener('seeked', h); r(null); }; v.addEventListener('seeked', h); setTimeout(h, 600); });
+        const res = detector.detect(v);
+        const det = res?.detections?.[0];
+        if (det?.boundingBox) {
+          faces++;
+          const bb = det.boundingBox;
+          samples.push({
+            time: sourceToTimeline(time) ?? time,
+            cx: (bb.originX + bb.width / 2) / Math.max(1, v.videoWidth),
+            cy: (bb.originY + bb.height / 2) / Math.max(1, v.videoHeight),
+          });
+        }
+        setReframeStatus(t('reframeRunning', { pct: Math.round(i / steps * 100) }));
+      }
+      detector.close?.();
+      if (!samples.length) { setReframeStatus(t('reframeNoFace')); }
+      else {
+        const targetAspect = ed.aspect === '9:16' ? 9 / 16 : ed.aspect === '1:1' ? 1 : 16 / 9;
+        const kfs = reframeKeyframes(smoothCenters(samples, 0.35), source.w, source.h, targetAspect, ed.background.reframeStrength)
+          .map(k => ({ id: uid(), ...k, source: 'reframe' }));
+        patch({ keyframes: [...ed.keyframes.filter(k => k.source !== 'reframe'), ...kfs],
+          background: { ...ed.background, reframeEnabled: true } });
+        setReframeStatus(t('reframeDone', { n: kfs.length, faces }));
+      }
+      seek(0); if (wasPlaying) { /* stay paused; user presses play */ }
+    } catch (e: any) {
+      setReframeStatus(t('reframeFailed', { msg: String(e?.message || e).slice(0, 120) }));
+    }
+    setReframeBusy(false);
+  }
+  function disableReframe() {
+    patch({ keyframes: ed.keyframes.filter(k => k.source !== 'reframe'),
+      background: { ...ed.background, reframeEnabled: false } });
+    setReframeStatus('');
+  }
+
+  /* ---- audio enhance chain ---- */
+  const audioChainRef = useRef<AudioChain | null>(null);
+  const stickerImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const [normGainDb, setNormGainDb] = useState(0);
+  function ensureAudioGraph(): { ctx: AudioContext; chain: AudioChain } | null {
+    const v = videoRef.current;
+    if (!v) return null;
+    if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
+    const actx = audioCtxRef.current;
+    if (!mediaSrcRef.current) mediaSrcRef.current = actx.createMediaElementSource(v);
+    if (!audioChainRef.current) {
+      audioChainRef.current = buildAudioChain(actx, edRef.current.audioFx);
+      audioChainRef.current.output.connect(actx.destination);
+    }
+    // route: source → chain (wet) or source → destination (dry A/B)
+    try { mediaSrcRef.current.disconnect(); } catch { /* noop */ }
+    if (edRef.current.audioFx.enabled) mediaSrcRef.current.connect(audioChainRef.current.input);
+    else mediaSrcRef.current.connect(actx.destination);
+    audioChainRef.current.setSettings(edRef.current.audioFx, normGainDb);
+    if (actx.state === 'suspended') actx.resume().catch(() => {});
+    return { ctx: actx, chain: audioChainRef.current };
+  }
+  function setAudioFx(p: Partial<AudioFxSettings>) {
+    const audioFx = { ...ed.audioFx, ...p };
+    patchQuiet({ audioFx });
+    edRef.current = { ...edRef.current, audioFx };
+    if (source) ensureAudioGraph();
+  }
+  async function measureLoudness() {
+    if (!fileRef.current) { setNotice(t('audioNeedImport')); return; }
+    const { samples } = await decodeAudio(fileRef.current);
+    const db = measureRmsDb(samples);
+    const gain = normalizationGainDb(samples, ed.audioFx.targetLoudnessDb);
+    setNormGainDb(gain);
+    setNotice(t('audioMeasured', { db: db.toFixed(1), gain: gain.toFixed(1) }));
+    if (audioChainRef.current) audioChainRef.current.setSettings(ed.audioFx, gain);
+  }
+
+  /* ---- templates & stickers ---- */
+  const [selSticker, setSelSticker] = useState<string | null>(null);
+  function applyTemplateById(id: string) {
+    const tpl = TEMPLATES.find(x => x.id === id);
+    if (!tpl) return;
+    let next = applyTemplate(ed, id, playhead);
+    // sound cue only if the user's library actually has that category
+    if (tpl.soundCue) {
+      const s = sounds.find(x => x.category === tpl.soundCue);
+      if (s) next = { ...next, placements: [...next.placements,
+        { id: uid(), soundId: s.id, name: s.name, start: playhead, volume: 0.8, fadeIn: 0.1, fadeOut: 0.2 }] };
+    }
+    commit(next);
+    setNotice(t('templateApplied', { name: t(tpl.nameKey as any) }));
+  }
+  function addSticker(defId: string, imageUrl = '') {
+    const st = newSticker(defId, playhead, imageUrl);
+    patch({ stickers: [...ed.stickers, st] });
+    setSelSticker(st.id);
+  }
+  function updateSticker(id: string, p: Partial<StickerItem>) {
+    patchQuiet({ stickers: edRef.current.stickers.map(s => (s.id === id ? { ...s, ...p } : s)) });
+  }
+
+
+  /* ================= Batch editing =================
+     Sequential queue: decode → silence analysis → optional ASR → cues →
+     real-time WebM export of kept segments (subtitles/zoom burned).
+     One item at a time; a failure never stops the queue. */
+  interface BatchRuntime extends BatchItemState {
+    file: File; url: string; thumb: string; w: number; h: number;
+    recipe: BatchRecipe | null;           // snapshot from "apply recipe", else current recipe
+    kept: Segment[]; cues: Cue[];
+    outputUrl: string; srtUrl: string;
+  }
+  const [batchItems, setBatchItems] = useState<BatchRuntime[]>([]);
+  const [recipe, setRecipe] = useState<BatchRecipe>(() => defaultRecipe({
+    asrProvider: asr.provider, asrLanguageMode: asr.languageMode,
+    asrModel: asr.provider === 'local' ? asr.localModel : asr.cloudModel,
+    qikou: (() => { try { return coerceQikou(JSON.parse(localStorage.getItem('ph-qikou-defaults') || 'null')); } catch { return defaultQikou(); } })(),
+  }));
+  const [batchPresets, setBatchPresets] = useState<NamedPreset[]>(() => parsePresets(localStorage.getItem(BATCH_PRESETS_KEY)));
+  const [presetName, setPresetName] = useState('');
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchPaused, setBatchPaused] = useState(false);
+  const [batchNotice, setBatchNotice] = useState('');
+  const batchControlRef = useRef<{ paused: boolean; cancelledIds: Set<string> }>({ paused: false, cancelledIds: new Set() });
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const batchJobIdRef = useRef('');
+  const batchItemsRef = useRef<BatchRuntime[]>([]);
+  batchItemsRef.current = batchItems;
+
+  function patchBatchItem(id: string, p: Partial<BatchRuntime>) {
+    setBatchItems(items => items.map(i => (i.id === id ? { ...i, ...p } : i)));
+  }
+  function batchEvent(id: string, ev: BatchEvent, extra?: Partial<BatchRuntime>) {
+    setBatchItems(items => items.map(i => (i.id === id ? { ...i, ...transitionItem(i, ev), ...extra } : i)));
+  }
+  async function addBatchFiles(files: FileList | File[]) {
+    const vids = Array.from(files).filter(f => f.type.startsWith('video') || /\.(mp4|mov|webm|mkv|m4v)$/i.test(f.name));
+    for (const file of vids) {
+      const base = newBatchItem(file.name);
+      const item: BatchRuntime = { ...base, file, url: '', thumb: '', w: 0, h: 0, recipe: null, kept: [], cues: [], outputUrl: '', srtUrl: '' };
+      setBatchItems(items => [...items, item]);
+      try {
+        const probed = await probeVideo(file);
+        patchBatchItem(item.id, { url: probed.url, thumb: probed.thumb, duration: probed.duration, w: probed.w, h: probed.h });
+      } catch {
+        batchEvent(item.id, { type: 'fail', error: t('batchAudioDecodeFailed') });
+      }
+    }
+  }
+  function persistPresets(list: NamedPreset[]) {
+    setBatchPresets(list);
+    try { localStorage.setItem(BATCH_PRESETS_KEY, serializePresets(list)); } catch { /* quota */ }
+  }
+  function saveBatchPreset() {
+    if (!presetName.trim()) { setBatchNotice(t('batchPresetNameRequired')); return; }
+    persistPresets(upsertPreset(batchPresets, presetName, recipe));
+    setBatchNotice(t('batchPresetSaved', { name: presetName.trim() }));
+  }
+  function loadBatchPreset() {
+    const p = batchPresets.find(x => x.id === selectedPresetId) || batchPresets[0];
+    if (!p) return;
+    setRecipe(coerceRecipe(p.recipe)); setPresetName(p.name);
+    setBatchNotice(t('batchPresetLoaded', { name: p.name }));
+  }
+  function deleteBatchPreset() {
+    const p = batchPresets.find(x => x.id === selectedPresetId) || batchPresets[0];
+    if (!p) return;
+    persistPresets(batchPresets.filter(x => x.id !== p.id));
+    setSelectedPresetId('');
+    setBatchNotice(t('batchPresetDeleted', { name: p.name }));
+  }
+  function applyRecipeTo(scope: 'all' | 'selected') {
+    const snap = coerceRecipe(recipe);
+    let n = 0;
+    setBatchItems(items => items.map(i => {
+      if (scope === 'selected' && !i.selected) return i;
+      n++; return { ...i, recipe: snap };
+    }));
+    setBatchNotice(t('batchApplied', { n }));
+  }
+  async function waitWhilePaused(id: string) {
+    while (batchControlRef.current.paused && !batchControlRef.current.cancelledIds.has(id)) await batchSleep(200);
+  }
+  async function processBatchItem(item: BatchRuntime): Promise<'done' | 'failed' | 'cancelled'> {
+    const r = coerceRecipe(item.recipe || recipe);
+    const ctrl = batchControlRef.current;
+    const cancelled = () => ctrl.cancelledIds.has(item.id);
+    try {
+      batchEvent(item.id, { type: 'startAnalyze' });
+      let samples: Float32Array, sampleRate: number;
+      try {
+        ({ samples, sampleRate } = await decodeAudioFile(item.file));
+      } catch { throw new Error(t('batchAudioDecodeFailed')); }
+      if (cancelled()) throw new ExportCancelledError();
+      await waitWhilePaused(item.id);
+      const dur = item.duration || samples.length / sampleRate;
+      const silParams = recipeSilenceParams(r);
+      // custom mode = 气口 settings (noise-floor threshold + subtitle-gap sync
+      // when cues already exist from a previous run)
+      const kept = r.silenceMode === 'custom'
+        ? analyzeQikou(samples, sampleRate, r.qikou, item.cues).kept
+        : silParams ? detectSilence(samples, sampleRate, silParams).kept : [{ start: 0, end: dur }];
+      if (!kept.length || keptDuration(kept) <= 0.05) throw new Error(t('batchNoKept'));
+      patchBatchItem(item.id, { kept, duration: dur });
+      batchEvent(item.id, { type: 'progress', pct: 15 });
+
+      let cues: Cue[] = item.cues;
+      if (r.asrEnabled) {
+        batchEvent(item.id, { type: 'startRecognize' });
+        await waitWhilePaused(item.id);
+        if (cancelled()) throw new ExportCancelledError();
+        const mode = languageMode(r.asrLanguageMode);
+        let tr: Transcript;
+        if (r.asrProvider === 'cloud') {
+          const wav = encodeWav16k(samples, sampleRate);
+          const ac = new AbortController(); batchAbortRef.current = ac;
+          tr = await transcribeCloud({
+            endpoint: asr.cloudEndpoint, apiKey: asr.cloudKey, model: r.asrModel, wav, mode,
+            signal: ac.signal,
+            onStage: (_stage, pct) => batchEvent(item.id, { type: 'progress', pct: 15 + Math.round(pct * 0.3) }),
+          });
+        } else {
+          if (!desktop?.asrTranscribe) throw new Error(t('localNeedsDesktop'));
+          const jobId = uid(); batchJobIdRef.current = jobId;
+          const filePath = desktop.getPathForFile?.(item.file) || '';
+          const res = await desktop.asrTranscribe({
+            jobId, filePath: filePath || undefined,
+            wavBase64: filePath ? undefined : bytesToBase64(encodeWav16k(samples, sampleRate)),
+            model: r.asrModel, language: mode.whisperLang, prompt: mode.prompt,
+            device: asr.localDevice, vadFilter: asr.vadFilter,
+          });
+          if (!res.ok || !res.transcript) throw new Error(res.error ? localizeError(t, lang, res.error) : t('localTranscribeFailed'));
+          tr = res.transcript;
+        }
+        if (cancelled()) throw new ExportCancelledError();
+        cues = segmentsToCues(tr.segments);
+        patchBatchItem(item.id, { cues });
+      }
+      batchEvent(item.id, { type: 'startExport' });
+      await waitWhilePaused(item.id);
+      if (!item.url) throw new Error(t('batchAudioDecodeFailed'));
+      const exportCtrl = { get paused() { return ctrl.paused; }, get cancelled() { return cancelled(); } };
+      const blob = await exportSegmentsWebM({
+        url: item.url, kept, cues, subtitlesEnabled: r.subtitlesEnabled,
+        aspect: r.aspect, resolution: r.resolution, zoom: r.zoom,
+        subSize: r.subSize, subColor: r.subColor, subBottom: r.subBottom,
+        control: exportCtrl,
+        onProgress: pct => batchEvent(item.id, { type: 'progress', pct: 45 + Math.round(pct * 0.54) }),
+        onAudioUnavailable: () => setBatchNotice(t('audioCaptureUnavailable')),
+      });
+      const outDur = keptDuration(kept);
+      const outputName = applyNaming(r.namingPattern, item.name, 'webm');
+      const srtUrl = cues.length ? URL.createObjectURL(new Blob([cuesToSrt(cues)], { type: 'text/plain' })) : '';
+      batchEvent(item.id, {
+        type: 'complete', outputName, outputDuration: outDur,
+        savedSec: Math.max(0, dur - outDur), subtitleCount: cues.length,
+      }, { outputUrl: URL.createObjectURL(blob), srtUrl, kept, cues });
+      return 'done';
+    } catch (e: any) {
+      if (cancelled() || e instanceof ExportCancelledError || e?.name === 'AbortError') {
+        batchEvent(item.id, { type: 'cancel' });
+        return 'cancelled';
+      }
+      batchEvent(item.id, { type: 'fail', error: localizeError(t, lang, String(e?.message || e)) });
+      return 'failed';
+    }
+  }
+  async function runBatch(scope: 'all' | 'selected' | 'failed', onlyId?: string) {
+    if (batchRunning) return;
+    let targets = batchItemsRef.current.filter(i =>
+      onlyId ? i.id === onlyId
+      : scope === 'all' ? true : scope === 'selected' ? i.selected : (i.status === 'failed' || i.status === 'cancelled'));
+    targets = targets.filter(i => !['analyzing', 'recognizing', 'exporting'].includes(i.status));
+    if (!targets.length) { setBatchNotice(t('batchNoTargets')); return; }
+    // (Re)queue targets: done/failed/cancelled items run again from scratch.
+    const ids = targets.map(i => i.id);
+    setBatchItems(items => items.map(i => (ids.includes(i.id) ? { ...i, ...transitionItem(i, { type: 'reset' }), outputUrl: '', srtUrl: '' } : i)));
+    batchControlRef.current = { paused: false, cancelledIds: new Set() };
+    setBatchPaused(false); setBatchRunning(true); setBatchNotice('');
+    let done = 0, failed = 0, cancelledCount = 0;
+    for (const id of ids) {
+      const item = batchItemsRef.current.find(i => i.id === id);
+      if (!item) continue;
+      if (batchControlRef.current.cancelledIds.has(id)) { batchEvent(id, { type: 'cancel' }); cancelledCount++; continue; }
+      const res = await processBatchItem({ ...item, status: 'waiting', progress: 0 });
+      if (res === 'done') done++; else if (res === 'failed') failed++; else cancelledCount++;
+    }
+    setBatchRunning(false); setBatchPaused(false);
+    batchControlRef.current.paused = false;
+    setBatchNotice(t('batchQueueDone', { done, failed, cancelled: cancelledCount }));
+  }
+  function toggleBatchPause() {
+    const next = !batchControlRef.current.paused;
+    batchControlRef.current.paused = next;
+    setBatchPaused(next);
+    if (next) setBatchNotice(t('batchPausedNote'));
+  }
+  function cancelBatchItem(id: string) {
+    batchControlRef.current.cancelledIds.add(id);
+    batchAbortRef.current?.abort();
+    if (desktop?.asrCancel && batchJobIdRef.current) desktop.asrCancel(batchJobIdRef.current);
+    const item = batchItemsRef.current.find(i => i.id === id);
+    if (item && item.status === 'waiting') batchEvent(id, { type: 'cancel' });
+  }
+  function openBatchInEditor(item: BatchRuntime) {
+    const r = coerceRecipe(item.recipe || recipe);
+    const clips: Clip[] = (item.kept.length ? item.kept : [{ start: 0, end: item.duration }])
+      .map(k => ({ id: uid(), name: item.name, in: k.start, out: k.end, transition: 'None', transitionDur: 0.4 }));
+    setMode('pro');
+    importVideo(item.file, { clips, cues: item.cues, aspect: r.aspect, subSize: r.subSize, subColor: r.subColor, subBottom: r.subBottom });
+    setNotice(t('batchOpenedInEditor', { name: item.name }));
+  }
+  const batchStatusLabel = (s: BatchItemState['status']) =>
+    s === 'waiting' ? t('batchStatusWaiting') : s === 'analyzing' ? t('batchStatusAnalyzing')
+    : s === 'recognizing' ? t('batchStatusRecognizing') : s === 'exporting' ? t('batchStatusExporting')
+    : s === 'done' ? t('batchStatusDone') : s === 'failed' ? t('batchStatusFailed') : t('batchStatusCancelled');
+
+
+  const homeCards: [string, string, string, () => void][] = [
+    ['🆕', t('cardNew'), t('cardNewDesc'), () => newProject('pro')],
+    ['🎬', t('cardImport'), t('cardImportDesc'), () => document.getElementById('import-video')?.click()],
+    ['⚡', t('cardQuick'), t('cardQuickDesc'), () => { newProject('quick'); setRightTab('Quick'); }],
+    ['🎚️', t('cardPro'), t('cardProDesc'), () => newProject('pro')],
+    ['🗂️', t('batchTitle'), t('cardBatchDesc'), () => setView('batch')],
+    ['📁', t('cardProjects'), t('cardProjectsDesc'), () => document.getElementById('recent')?.scrollIntoView({ behavior: 'smooth' })],
+    ['🔊', t('cardSounds'), t('cardSoundsDesc'), () => { setView('editor'); setLeftTab('Sounds'); }],
+    ['✨', t('cardTransitions'), t('cardTransitionsDesc'), () => { setView('editor'); setLeftTab('Transitions'); }],
+    ['🖼️', t('cardMedia'), t('cardMediaDesc'), () => { setView('editor'); setLeftTab('Media'); }],
+    ['⚙️', t('settings'), t('cardSettingsDesc'), () => setView('settings')],
+  ];
+
+  if (view === 'home') return (<div>
+    <div className="topbar"><span className="logo">{t('appName')}</span><span className="muted">{t('appNameSub')}</span>
+      <span className="badge ok">{asr.provider === 'local' ? t('asrBadgeLocal', { model: asr.localModel, lang: langModeLabel(t, asr.languageMode) }) : t('asrBadgeCloud', { lang: langModeLabel(t, asr.languageMode) })}</span>
+      <span className="badge">{localOnly.localOnly ? t('offlineBadge') : (isOnline ? t('onlineBadge') : t('offlineBadge'))}</span><span style={{ flex: 1 }} />
+      {langSwitcher}
+      <button onClick={() => setView('settings')}>{t('settings')}</button></div>
+    <div className="home">
+      <div className="hero"><h1>{t('heroTitle')}</h1>
+        <p>{t('heroBody')}</p></div>
+      <input id="import-video" type="file" accept="video/*" hidden onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} />
+      <div className="grid">{homeCards.map(([ic, t, d, fn]) => (
+        <button key={t} className="card" onClick={fn}><span className="ic">{ic}</span><h3>{t}</h3><p>{d}</p></button>))}</div>
+      <h3 id="recent">{t('myProjectsRecent')}</h3>
+      {projects.length === 0 ? <p className="muted">{t('noProjects')}</p> :
+        <div className="recent">{projects.map(p => (
+          <div key={p.id} className="proj" onClick={() => { setProjectId(p.id); setProjectName(p.name); setCreatedAt(p.createdAt); setView('editor'); setNotice(t('projectLoadedNotice')); }}>
+            {p.thumbnail ? <img src={p.thumbnail} alt="" /> : <img alt="" />}
+            <div><b>{p.name}</b><br /><small>{new Date(p.createdAt).toLocaleString()} · {fmt(p.duration)}</small></div>
+          </div>))}</div>}
+    </div></div>);
+
+  if (view === 'settings') return (<div>
+    <div className="topbar"><button onClick={() => setView('home')}>{t('backHome')}</button><span className="logo">{t('appName')}</span><span className="muted">{t('settings')}</span><span style={{ flex: 1 }} />{langSwitcher}</div>
+    <div className="home">
+      <h3>{t('language')}</h3>
+      <div className="row">{langSwitcher}
+        <span className="muted">{t('langNote')}</span></div>
+      <h3>{t('localModeTitle')}</h3>
+      <p className="muted">{t('localModeBody')}</p>
+      <div className="row">
+        <button className={localOnly.localOnly ? 'primary' : ''} onClick={() => setLocalOnly({ ...localOnly, localOnly: true })}>{t('localModeOn')}</button>
+        <button className={!localOnly.localOnly ? 'primary' : ''} onClick={() => setLocalOnly({ ...localOnly, localOnly: false })}>{t('localModeOff')}</button>
+        <span className="badge">{localOnly.localOnly ? t('offlineBadge') : (isOnline ? t('onlineBadge') : t('offlineBadge'))}</span>
+        {appInfo && <span className="muted">{appInfo.portable ? t('portableMode') : t('installedMode')}</span>}
+      </div>
+      <h3>{t('modelMgrTitle')}</h3>
+      <p className="muted">{t('modelMgrBody')}</p>
+      {!desktop ? <p className="muted">{t('modelMgrDesktopOnly')}</p> : <div>
+        {modelsInfo && <p className="muted">{t('modelsDirLabel', { dir: modelsInfo.modelsDir })}
+          {modelsInfo.freeBytes != null && <> · {t('diskFree', { size: formatBytes(modelsInfo.freeBytes) })}</>}</p>}
+        {WHISPER_MODELS.map(m => {
+          const st = modelsInfo?.models?.find((x: any) => x.id === m.id);
+          const prog = modelProgress[m.id];
+          const downloading = prog && prog.pct > 0 && prog.pct < 100;
+          return (<div key={m.id} className="row" style={{ alignItems: 'center' }}>
+            <b style={{ minWidth: 90 }}>{m.id}</b>
+            <span className="muted" style={{ minWidth: 70 }}>{m.sizeLabel}</span>
+            <span className="muted" style={{ flex: 1 }}>{lang === 'zh-CN' ? m.noteZh : m.noteEn}
+              {m.recommended && <> · {t('modelRecommended')}</>}
+              {st?.installed ? <> · {t('modelInstalled')} ({formatBytes(st.sizeBytes)})</>
+                : st?.partialBytes > 0 ? <> · {t('modelPartial', { size: formatBytes(st.partialBytes) })}</>
+                : <> · {t('modelNotInstalled')}</>}
+              {downloading && <> · {prog.pct}%</>}</span>
+            {downloading
+              ? <button onClick={() => desktop.modelCancel?.(m.id)}>{t('modelPause')}</button>
+              : st?.installed
+                ? <><button disabled={asr.localModel === m.id} onClick={() => setAsr({ ...asr, localModel: m.id })}>
+                    {asr.localModel === m.id ? t('modelIsDefault') : t('modelSetDefault')}</button>
+                  <button onClick={async () => { await desktop.modelDelete?.(m.id); refreshModels(); }}>{t('modelDelete')}</button></>
+                : <button className="primary" onClick={async () => {
+                    setModelProgress(p => ({ ...p, [m.id]: { pct: 1, stage: 'start' } }));
+                    const r = await desktop.modelDownload?.(m.id);
+                    setModelProgress(p => ({ ...p, [m.id]: { pct: r?.ok ? 100 : 0, stage: r?.ok ? 'done' : 'error' } }));
+                    setNotice(r?.ok ? t('modelDownloadDone', { model: m.id }) : t('modelDownloadFailed', { msg: r?.error || '' }));
+                    if (r?.ok) setAsr(a => ({ ...a, localModel: m.id }));
+                    refreshModels();
+                  }}>{st?.partialBytes > 0 ? t('modelResume') : t('modelDownload')}</button>}
+          </div>);
+        })}
+      </div>}
+      <h3>{t('cloudOptInTitle')}</h3>
+      <p className="muted">{t('cloudOptInWarn')}</p>
+      <div className="row">
+        {localOnly.cloudOptIn
+          ? <button onClick={() => setLocalOnly({ ...localOnly, cloudOptIn: false })}>{t('cloudOptInDisable')}</button>
+          : <button onClick={() => { if (window.confirm(t('cloudOptInWarn'))) setLocalOnly({ ...localOnly, cloudOptIn: true }); }}>{t('cloudOptInEnable')}</button>}
+      </div>
+      <h3>{t('asrProviderTitle')}</h3>
+      <p className="muted">{t('asrProviderBody')}</p>
+      <div className="row">
+        <button className={asr.provider === 'local' ? 'primary' : ''} onClick={() => setAsr({ ...asr, provider: 'local' })}>{t('localWhisperPrivate')}</button>
+        {localOnly.cloudOptIn && <button className={asr.provider === 'cloud' ? 'primary' : ''} onClick={() => setAsr({ ...asr, provider: 'cloud' })}>{t('cloudApi')}</button>}
+        <label>{t('spokenLanguage')}<select value={asr.languageMode} onChange={e => setAsr({ ...asr, languageMode: e.target.value as AsrSettings['languageMode'] })}>
+          {LANGUAGE_MODES.map(m => <option key={m.id} value={m.id}>{langModeLabel(t, m.id)}</option>)}</select></label>
+      </div>
+      <p className="muted">{langModeNote(t, asr.languageMode)}</p>
+      {asr.provider === 'local' ? <div>
+        <div className="row">
+          <label>{t('model')}<select value={asr.localModel} onChange={e => setAsr({ ...asr, localModel: e.target.value })}>
+            {LOCAL_MODELS.map(m => <option key={m}>{m}</option>)}</select></label>
+          <label>{t('device')}<select value={asr.localDevice} onChange={e => setAsr({ ...asr, localDevice: e.target.value as AsrSettings['localDevice'] })}>
+            <option value="auto">{t('deviceAuto')}</option><option value="cpu">{t('deviceCpu')}</option><option value="cuda">{t('deviceCuda')}</option></select></label>
+          <label style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <input type="checkbox" checked={asr.vadFilter} onChange={e => setAsr({ ...asr, vadFilter: e.target.checked })} />
+            {t('vadFilter')}</label>
+          <button onClick={checkLocalAsr}>{t('checkLocalAsr')}</button>
+        </div>
+        <p className="muted">{t('modelSizesNote')}{desktop ? '' : ` ${t('browserLocalNote')}`}</p>
+        <p className="muted">{t('windowsSetupNote')} <code>py -m pip install faster-whisper av==12.3.0</code>。{t('fullGuideReadme')}</p>
+        {asrCheck && <p className="muted">{asrCheck}</p>}
+      </div> : <div>
+        <div className="row">
+          <label>{t('providerEndpoint')}<input style={{ width: 380 }} placeholder="https://api.openai.com/v1/audio/transcriptions" value={asr.cloudEndpoint}
+            onChange={e => setAsr({ ...asr, cloudEndpoint: e.target.value })} /></label>
+          <label>{t('model')}<input style={{ width: 160 }} value={asr.cloudModel}
+            onChange={e => setAsr({ ...asr, cloudModel: e.target.value })} /></label>
+          <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={asr.cloudKey}
+            onChange={e => setAsr({ ...asr, cloudKey: e.target.value })} /></label>
+        </div>
+        <p className="muted">{t('cloudPrivacy')}</p>
+      </div>}
+      <h3>{t('storage')}</h3>
+      <p className="muted">{t('storageBody')}</p>
+      <button onClick={() => { localStorage.removeItem('ph-autosave'); localStorage.removeItem('ph-projects'); setProjects([]); setNotice(t('localDataCleared')); }}>{t('clearLocalData')}</button>
+      {notice && <p className="muted">{notice}</p>}
+    </div></div>);
+
+  if (view === 'batch') {
+    const doneCount = batchItems.filter(i => i.status === 'done').length;
+    const failedCount = batchItems.filter(i => i.status === 'failed').length;
+    const selectedCount = batchItems.filter(i => i.selected).length;
+    const setR = (p: Partial<BatchRecipe>) => setRecipe(r => coerceRecipe({ ...r, ...p }));
+    return (<div>
+      <div className="topbar">
+        <button onClick={() => setView('home')}>{t('backHome')}</button>
+        <span className="logo">{t('appName')}</span>
+        <span className="badge">{t('batchTitle')}</span>
+        <span className="muted">{t('batchSubtitle')}</span>
+        <span style={{ flex: 1 }} />{langSwitcher}
+        <button onClick={() => setView('settings')}>{t('settings')}</button>
+      </div>
+      <div className="batch-layout">
+        <div className="batch-main">
+          <p className="muted batch-note">{t('batchHonestNote')}</p>
+          <div className="dropzone"
+            onDragOver={e => e.preventDefault()}
+            onDrop={e => { e.preventDefault(); if (e.dataTransfer.files.length) addBatchFiles(e.dataTransfer.files); }}
+            onClick={() => document.getElementById('batch-files')?.click()}>
+            🗂️ {t('batchDropHint')}
+          </div>
+          <input id="batch-files" type="file" accept="video/*,.mkv" multiple hidden
+            onChange={e => { if (e.target.files?.length) addBatchFiles(e.target.files); e.target.value = ''; }} />
+          <div className="row">
+            <h3 style={{ margin: 0 }}>{t('batchQueue', { n: batchItems.length })}</h3>
+            <span className="muted">{t('batchSelectedCount', { n: selectedCount, total: batchItems.length })}</span>
+            <button onClick={() => setBatchItems(items => items.map(i => ({ ...i, selected: true })))}>{t('batchSelectAll')}</button>
+            <button onClick={() => setBatchItems(items => items.map(i => ({ ...i, selected: false })))}>{t('batchSelectNone')}</button>
+          </div>
+          <progress value={overallProgress(batchItems)} max={100} />
+          <p className="muted">{t('batchOverall', { pct: overallProgress(batchItems), done: doneCount, failed: failedCount, total: batchItems.length })}</p>
+          <div className="row">
+            <button className="primary" disabled={batchRunning || !batchItems.length} onClick={() => runBatch('all')}>{t('batchStartAll')}</button>
+            <button className="primary" disabled={batchRunning || !selectedCount} onClick={() => runBatch('selected')}>{t('batchStartSelected')}</button>
+            {batchRunning && <button onClick={toggleBatchPause}>{batchPaused ? t('batchResumeQueue') : t('batchPauseQueue')}</button>}
+            <button disabled={batchRunning || !failedCount} onClick={() => runBatch('failed')}>{t('batchRetryFailed')}</button>
+            <button disabled={batchRunning || !doneCount}
+              onClick={() => setBatchItems(items => items.filter(i => i.status !== 'done'))}>{t('batchClearDone')}</button>
+            <button disabled={!batchItems.length}
+              onClick={() => download('batch-report.csv', new Blob(['\ufeff' + reportCsv(batchItems)], { type: 'text/csv;charset=utf-8' }))}>{t('batchReportCsv')}</button>
+            <button disabled={!batchItems.length}
+              onClick={() => download('batch-report.json', new Blob([reportJson(batchItems)], { type: 'application/json' }))}>{t('batchReportJson')}</button>
+          </div>
+          {batchNotice && <p className="muted">{batchNotice}</p>}
+          {batchItems.length === 0 && <p className="muted">{t('batchEmpty')}</p>}
+          {batchItems.map(item => (
+            <div key={item.id} className="list-item batch-item">
+              <input type="checkbox" checked={item.selected}
+                onChange={e => patchBatchItem(item.id, { selected: e.target.checked })} />
+              {item.thumb ? <img src={item.thumb} alt="" className="batch-thumb" /> : <span className="batch-thumb batch-thumb-empty">🎬</span>}
+              <div style={{ flex: 1, minWidth: 220 }}>
+                <b>{item.name}</b>{' '}
+                <span className={`badge ${item.status === 'done' ? 'ok' : item.status === 'failed' ? 'warn' : ''}`}>{batchStatusLabel(item.status)}</span>
+                <br /><small>{t('batchDuration', { dur: fmt(item.duration) })}{item.w ? ` · ${item.w}×${item.h}` : ''}</small>
+                <progress value={item.progress} max={100} />
+                {item.status === 'done' && item.outputDuration !== null && (
+                  <small>{t('batchResultLine', {
+                    orig: fmt(item.duration), out: fmt(item.outputDuration),
+                    saved: (item.savedSec ?? 0).toFixed(1), subs: item.subtitleCount ?? 0,
+                  })}</small>)}
+                {item.status === 'failed' && item.error && <small>{t('batchItemError', { msg: item.error })}</small>}
+                <div className="row" style={{ margin: '6px 0 0' }}>
+                  {item.outputUrl && <a href={item.outputUrl} download={item.outputName || applyNaming(recipe.namingPattern, item.name)}><button className="primary">{t('batchDownloadVideo')}</button></a>}
+                  {item.srtUrl && <a href={item.srtUrl} download={applyNaming(recipe.namingPattern, item.name, 'srt')}><button>{t('batchDownloadSrt')}</button></a>}
+                  <button onClick={() => openBatchInEditor(item)}>{t('batchOpenInEditor')}</button>
+                  {(item.status === 'waiting' || ['analyzing', 'recognizing', 'exporting'].includes(item.status)) &&
+                    <button onClick={() => cancelBatchItem(item.id)}>{t('batchCancelItem')}</button>}
+                  {(item.status === 'failed' || item.status === 'cancelled') &&
+                    <button disabled={batchRunning} onClick={() => runBatch('all', item.id)}>{t('batchRetryItem')}</button>}
+                  <button disabled={['analyzing', 'recognizing', 'exporting'].includes(item.status)}
+                    onClick={() => setBatchItems(items => items.filter(i => i.id !== item.id))}>{t('batchRemoveItem')}</button>
+                </div>
+              </div>
+              <span className="muted">{item.progress}%</span>
+            </div>))}
+        </div>
+        <div className="batch-side">
+          <h3>{t('batchRecipe')}</h3>
+          <label>{t('batchSilenceMode')}
+            <select value={recipe.silenceMode} onChange={e => {
+              const mode = e.target.value as SilenceMode;
+              setR({ silenceMode: mode, ...(mode !== 'custom' && mode !== 'none' ? { silence: { ...PRESETS[mode] } } : {}) });
+            }}>
+              {(['gentle', 'standard', 'aggressive', 'custom', 'none'] as SilenceMode[]).map(m =>
+                <option key={m} value={m}>{presetLabel(t, m)}</option>)}
+            </select></label>
+          {recipe.silenceMode !== 'none' && <>
+            <label>{t('thresholdLabel', { db: recipe.silence.thresholdDb })}
+              <input type="range" min={-60} max={-20} step={1} value={recipe.silence.thresholdDb}
+                onChange={e => setR({ silenceMode: 'custom', silence: { ...recipe.silence, thresholdDb: +e.target.value } })} /></label>
+            <label>{t('minSilenceLabel', { sec: recipe.silence.minSilence.toFixed(2) })}
+              <input type="range" min={0.15} max={2} step={0.05} value={recipe.silence.minSilence}
+                onChange={e => setR({ silenceMode: 'custom', silence: { ...recipe.silence, minSilence: +e.target.value } })} /></label>
+            <label>{t('prePaddingLabel', { sec: recipe.silence.prePadding.toFixed(2) })}
+              <input type="range" min={0} max={0.6} step={0.01} value={recipe.silence.prePadding}
+                onChange={e => setR({ silenceMode: 'custom', silence: { ...recipe.silence, prePadding: +e.target.value } })} /></label>
+            <label>{t('postPaddingLabel', { sec: recipe.silence.postPadding.toFixed(2) })}
+              <input type="range" min={0} max={0.6} step={0.01} value={recipe.silence.postPadding}
+                onChange={e => setR({ silenceMode: 'custom', silence: { ...recipe.silence, postPadding: +e.target.value } })} /></label>
+          </>}
+          <div className="qikou-card" style={{ margin: '4px 0' }}>
+            <b>✂️ {t('qikouTitle')}</b>
+            <label>{t('qikouMinPause')} ({recipe.qikou.minPauseSec.toFixed(2)}s)
+              <input type="range" min={0.2} max={2.5} step={0.05} value={recipe.qikou.minPauseSec}
+                onChange={e => setR({ silenceMode: 'custom', qikou: { ...recipe.qikou, minPauseSec: +e.target.value } })} /></label>
+            <label>{t('qikouPadding')} ({recipe.qikou.breathingPaddingSec.toFixed(2)}s)
+              <input type="range" min={0} max={0.6} step={0.01} value={recipe.qikou.breathingPaddingSec}
+                onChange={e => setR({ silenceMode: 'custom', qikou: { ...recipe.qikou, breathingPaddingSec: +e.target.value } })} /></label>
+            <label>{t('qikouSensitivity')} ({recipe.qikou.noiseSensitivity}%)
+              <input type="range" min={0} max={100} step={1} value={recipe.qikou.noiseSensitivity}
+                onChange={e => setR({ silenceMode: 'custom', qikou: { ...recipe.qikou, noiseSensitivity: +e.target.value } })} /></label>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={recipe.qikou.syncSubtitleGaps}
+                onChange={e => setR({ silenceMode: 'custom', qikou: { ...recipe.qikou, syncSubtitleGaps: e.target.checked } })} />
+              {t('qikouSyncSubs')}</label>
+          </div>
+          <label>{t('batchAspect')}
+            <select value={recipe.aspect} onChange={e => setR({ aspect: e.target.value as Aspect })}>
+              <option value="9:16">9:16</option><option value="16:9">16:9</option><option value="1:1">1:1</option>
+            </select></label>
+          <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <input type="checkbox" checked={recipe.asrEnabled} onChange={e => setR({ asrEnabled: e.target.checked })} />
+            {t('batchAsrOn')}</label>
+          {recipe.asrEnabled && <>
+            <label>{t('batchAsrProvider')}
+              <select value={recipe.asrProvider} onChange={e => {
+                const provider = e.target.value as 'local' | 'cloud';
+                setR({ asrProvider: provider, asrModel: provider === 'local' ? asr.localModel : asr.cloudModel });
+              }}>
+                {localOnly.cloudOptIn && <option value="cloud">{t('cloudApi')}</option>}
+                <option value="local">{t('localWhisperPrivate')}</option>
+              </select></label>
+            <label>{t('spokenLanguage')}
+              <select value={recipe.asrLanguageMode} onChange={e => setR({ asrLanguageMode: e.target.value })}>
+                {LANGUAGE_MODES.map(m => <option key={m.id} value={m.id}>{langModeLabel(t, m.id)}</option>)}
+              </select></label>
+            <label>{t('batchAsrModel')}
+              {recipe.asrProvider === 'local'
+                ? <select value={recipe.asrModel} onChange={e => setR({ asrModel: e.target.value })}>
+                    {LOCAL_MODELS.map(m => <option key={m}>{m}</option>)}</select>
+                : <input value={recipe.asrModel} onChange={e => setR({ asrModel: e.target.value })} />}</label>
+            {recipe.asrProvider === 'local' && !desktop && <p className="muted">{t('batchAsrLocalBrowserNote')}</p>}
+          </>}
+          <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <input type="checkbox" checked={recipe.subtitlesEnabled} onChange={e => setR({ subtitlesEnabled: e.target.checked })} />
+            {t('batchSubtitlesOn')}</label>
+          {recipe.subtitlesEnabled && <>
+            <label>{t('batchSubTemplate')}</label>
+            <div className="row">
+              {([[t('tplBoldYellow'), '#ffe600', 36], [t('tplCleanWhite'), '#ffffff', 28], [t('tplNeonPink'), '#ff7ac0', 34]] as [string, string, number][]).map(([n, c, sz]) =>
+                <button key={n} onClick={() => setR({ subColor: c, subSize: sz })}>{n}</button>)}
+            </div>
+            <label>{t('fontSize')}<input type="range" min={16} max={52} value={recipe.subSize}
+              onChange={e => setR({ subSize: +e.target.value })} /></label>
+            <label>{t('color')}<input type="color" value={recipe.subColor}
+              onChange={e => setR({ subColor: e.target.value })} /></label>
+            {!recipe.asrEnabled && <p className="muted">{t('batchSubNoAsrNote')}</p>}
+          </>}
+          <label>{t('batchZoom')}
+            <select value={recipe.zoom} onChange={e => setR({ zoom: +e.target.value })}>
+              {ZOOM_PRESETS.map(z => <option key={z} value={z}>{Math.round(z * 100)}%</option>)}
+            </select></label>
+          <label>{t('batchResolution')}
+            <select value={recipe.resolution} onChange={e => setR({ resolution: e.target.value as BatchRecipe['resolution'] })}>
+              <option value="720p">{t('res720')}</option>
+              <option value="1080p">{t('res1080')}</option>
+              <option value="480p">{t('res480')}</option>
+            </select></label>
+          <label>{t('batchFormat')}
+            <select value={recipe.format} disabled><option value="webm">{t('batchFormatWebmOnly')}</option></select></label>
+          <label>{t('batchNaming')}
+            <input value={recipe.namingPattern} onChange={e => setRecipe(r => ({ ...r, namingPattern: e.target.value }))} /></label>
+          <div className="row">
+            <button onClick={() => applyRecipeTo('all')}>{t('batchApplyAll')}</button>
+            <button onClick={() => applyRecipeTo('selected')}>{t('batchApplySelected')}</button>
+          </div>
+          <h4>{t('batchPresetName')}</h4>
+          <div className="row">
+            <input value={presetName} placeholder={t('batchPresetPlaceholder')} style={{ flex: 1 }}
+              onChange={e => setPresetName(e.target.value)} />
+            <button onClick={saveBatchPreset}>{t('batchSavePreset')}</button>
+          </div>
+          <div className="row">
+            <select value={selectedPresetId} style={{ flex: 1 }} onChange={e => setSelectedPresetId(e.target.value)}>
+              {batchPresets.length === 0 && <option value="">{t('batchNoPresets')}</option>}
+              {batchPresets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+            <button disabled={!batchPresets.length} onClick={loadBatchPreset}>{t('batchLoadPreset')}</button>
+            <button disabled={!batchPresets.length} onClick={deleteBatchPreset}>{t('batchDeletePreset')}</button>
+          </div>
+        </div>
+      </div>
+    </div>);
+  }
+
+  const frameH = ed.aspect === '9:16' ? 'min(58vh, 640px)' : ed.aspect === '1:1' ? 'min(58vh, 560px)' : 'min(52vh, 520px)';
+  const frameW = ed.aspect === '9:16' ? 'calc(min(58vh,640px) * 0.5625)' : ed.aspect === '1:1' ? 'min(58vh,560px)' : 'calc(min(52vh,520px) * 1.777)';
+
+  return (<div>
+    <div className="topbar">
+      <button onClick={() => setView('home')}>{t('backHome')}</button>
+      <span className="logo">{t('appName')}</span>
+      <input value={projectName} onChange={e => setProjectName(e.target.value)} style={{ width: 220 }} />
+      <span className="badge">{mode === 'quick' ? t('quickEdit') : t('proEdit')}</span>
+      <button onClick={() => { setMode(mode === 'quick' ? 'pro' : 'quick'); setRightTab(mode === 'quick' ? 'Silence' : 'Quick'); }}>
+        {mode === 'quick' ? t('switchToPro') : t('switchToQuick')}</button>
+      <span style={{ flex: 1 }} />
+      <button onClick={undo} disabled={!undoRef.current.length}>{t('undo')}</button>
+      <button onClick={redo} disabled={!redoRef.current.length}>{t('redo')}</button>
+      <button onClick={saveProjectMeta}>{t('saveProject')}</button>
+      {langSwitcher}
+      <button className="primary" onClick={() => setRightTab('Export')}>{t('exportBtn')}</button>
+    </div>
+    <div className="editor">
+      <div className="work">
+        <div className="panel">
+          <div className="tabs">{([['Media', t('tabMedia')], ['Templates', t('tabTemplates')], ['Stickers', t('tabStickers')], ['Background', t('tabBackground')], ['Sounds', t('tabSounds')], ['Transitions', t('tabTransitions')], ['Subtitles', t('tabSubtitles')], ['ASR', t('tabAsr')]] as [string, string][]).map(([id, label]) =>
+            <button key={id} className={leftTab === id ? 'on' : ''} onClick={() => setLeftTab(id)}>{label}</button>)}</div>
+          {leftTab === 'Media' && <div>
+            <h3>{t('mediaLibrary')}</h3>
+            <label className="row">{t('importTalkingVideo')}<input type="file" accept="video/*" onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} /></label>
+            {source && <p className="muted">{source.name}<br />{source.w}×{source.h} · {fmt(source.duration)}</p>}
+            <h4>{t('imagesBroll')}</h4>
+            <input type="file" accept="image/*,video/*" multiple onChange={e => e.target.files && importMedia(e.target.files)} />
+            <p className="muted">{t('heuristicNote')}</p>
+            {media.map(m => <div key={m.id} className="list-item">
+              {m.kind === 'image' ? <img src={m.url} alt="" style={{ width: '100%', borderRadius: 6 }} /> : <video src={m.url} style={{ width: '100%' }} controls />}
+              <b>{m.name}</b> <span className="badge">{categoryLabel(t, m.category)}</span>
+              <div className="row"><button onClick={() => setPipId(pipId === m.id ? null : m.id)}>{pipId === m.id ? t('removePip') : t('showPip')}</button>
+              <button onClick={() => setMedia(media.filter(x => x.id !== m.id))}>{t('delete')}</button></div></div>)}
+          </div>}
+          {leftTab === 'Sounds' && <div>
+            <h3>{t('soundLibrary')}</h3>
+            <input type="file" accept=".mp3,.wav,.aac,.m4a,audio/*" multiple onChange={e => e.target.files && importSounds(e.target.files)} />
+            <p className="muted">{t('soundHeuristicNote')}</p>
+            {sounds.map(s => <div key={s.id} className="list-item">
+              <b>{s.favorite ? '⭐ ' : ''}{s.name}</b><br /><small>{s.format} · {fmt(s.duration)}{s.keywords ? ` · ${s.keywords}` : ''}</small>
+              <audio src={s.url} controls style={{ width: '100%', height: 32 }} />
+              <div className="row"><select value={s.category} onChange={e => setSounds(sounds.map(x => x.id === s.id ? { ...x, category: e.target.value } : x))}>
+                {SOUND_CATS.map(c => <option key={c} value={c}>{categoryLabel(t, c)}</option>)}</select>
+                <button onClick={() => addSoundToTimeline(s)}>{t('useAtPlayhead')}</button>
+                <button onClick={() => setSounds(sounds.map(x => x.id === s.id ? { ...x, favorite: !x.favorite } : x))}>⭐</button>
+                <button onClick={() => setSounds(sounds.filter(x => x.id !== s.id))}>{t('delete')}</button></div></div>)}
+            <h4>{t('placedSounds')}</h4>
+            {ed.placements.map(p => <div key={p.id} className="list-item"><b>{p.name}</b> <small>{t('atTime', { time: fmt(p.start) })}</small>
+              <div className="row"><label>{t('volume')}<input type="range" min={0} max={1} step={0.05} value={p.volume}
+                onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, volume: +e.target.value } : x) })} /></label>
+                <label>{t('fadeIn')}<input type="number" step={0.1} min={0} value={p.fadeIn} style={{ width: 64 }}
+                onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, fadeIn: +e.target.value } : x) })} /></label>
+                <label>{t('fadeOut')}<input type="number" step={0.1} min={0} value={p.fadeOut} style={{ width: 64 }}
+                onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, fadeOut: +e.target.value } : x) })} /></label>
+                <button onClick={() => patch({ placements: ed.placements.filter(x => x.id !== p.id) })}>{t('remove')}</button></div></div>)}
+          </div>}
+          {leftTab === 'Transitions' && <div>
+            <h3>{t('transitionLibrary')}</h3>
+            <p className="muted">{t('transitionNote')}</p>
+            <div className="row">{TRANSITIONS.map(tr => <button key={tr} disabled={!sel}
+              onClick={() => sel && updateClip(sel.id, { transition: tr })}>{transitionLabel(t, tr)}</button>)}</div>
+            {sel && <div className="list-item">{t('clipTransition')} <b>{transitionLabel(t, sel.transition)}</b>
+              <label>{t('durationSec')}<input type="range" min={0.1} max={1.5} step={0.1} value={sel.transitionDur}
+                onChange={e => updateClip(sel.id, { transitionDur: +e.target.value })} /></label></div>}
+            {!sel && <p className="muted">{t('noClipSelected')}</p>}
+          </div>}
+          {leftTab === 'Subtitles' && <div>
+            <h3>{t('subtitles')}</h3>
+            <div className="row"><button onClick={addCue}>{t('addCue')}</button>
+              <button onClick={() => download('subtitles.srt', new Blob([cuesToSrt(ed.cues)], { type: 'text/plain' }))}>{t('exportSrt')}</button>
+              <label>{t('importSrt')}<input type="file" accept=".srt" onChange={async e => { const f = e.target.files?.[0]; if (f) patch({ cues: parseSrt(await f.text()) }); }} /></label></div>
+            <div className="row">
+              <label>{t('fontSize')}<input type="range" min={16} max={52} value={ed.subSize} onChange={e => patch({ subSize: +e.target.value })} /></label>
+              <label>{t('color')}<input type="color" value={ed.subColor} onChange={e => patch({ subColor: e.target.value })} /></label>
+              <label>{t('bottomPct')}<input type="range" min={2} max={45} value={ed.subBottom} onChange={e => patch({ subBottom: +e.target.value })} /></label>
+              <label>{t('highlightWord')}<input value={ed.highlight} placeholder={t('highlightPlaceholder')} onChange={e => patch({ highlight: e.target.value })} /></label>
+            </div>
+            <div className="row">{([[t('tplBoldYellow'), '#ffe600', 36], [t('tplCleanWhite'), '#ffffff', 28], [t('tplNeonPink'), '#ff7ac0', 34]] as [string, string, number][]).map(([n, c, sz]) =>
+              <button key={n} onClick={() => patch({ subColor: c, subSize: sz })}>{n}</button>)}</div>
+            <div className="row">
+              <label style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <input type="checkbox" checked={reviewOnly} onChange={e => setReviewOnly(e.target.checked)} />
+                {t('reviewOnly', { n: ed.cues.filter(c => c.lowConfidence).length })}</label>
+              <label>{t('offsetSec')}<input type="number" step={0.1} value={cueOffset} style={{ width: 64 }}
+                onChange={e => setCueOffset(+e.target.value)} /></label>
+              <button onClick={() => patch({ cues: offsetCues(ed.cues, cueOffset) })}>{t('shiftAllCues')}</button>
+            </div>
+            <p className="muted">{t('cueTimesNote')}</p>
+            {[...ed.cues].sort((a, b) => a.start - b.start).filter(c => !reviewOnly || c.lowConfidence).map(c => <div key={c.id} className="list-item">
+              {c.lowConfidence && <span className="badge warn">{t('needsReview')}</span>}
+              {c.words?.length ? <span className="badge">{t('wordsCount', { n: c.words.length })}</span> : null}
+              <div className="row"><input type="number" step={0.1} value={c.start.toFixed(1)} style={{ width: 70 }}
+                onChange={e => patch({ cues: ed.cues.map(x => x.id === c.id ? { ...x, start: +e.target.value } : x) })} />→
+                <input type="number" step={0.1} value={c.end.toFixed(1)} style={{ width: 70 }}
+                onChange={e => patch({ cues: ed.cues.map(x => x.id === c.id ? { ...x, end: +e.target.value } : x) })} />
+                <button onClick={() => { const tt = sourceToTimeline(c.start); if (tt === null) setNotice(t('cueInCut')); else seek(tt); }}>▶</button>
+                <button onClick={() => patch({ cues: mergeCues(ed.cues, c.id) })}>{t('mergeDown')}</button>
+                <button onClick={() => patch({ cues: splitCue(ed.cues, c.id) })}>{t('split')}</button>
+                <button onClick={() => patch({ cues: ed.cues.filter(x => x.id !== c.id) })}>{t('delete')}</button></div>
+              <textarea rows={2} style={{ width: '100%' }} value={c.text}
+                onChange={e => patch({ cues: ed.cues.map(x => x.id === c.id ? { ...x, text: e.target.value } : x) })} /></div>)}
+          </div>}
+          {leftTab === 'Templates' && <div>
+            <h3>{t('templatesTitle')}</h3>
+            <p className="muted">{t('templatesNote')}</p>
+            <div className="grid" style={{ gridTemplateColumns: '1fr 1fr', margin: '10px 0' }}>
+              {TEMPLATES.map(tpl => (
+                <button key={tpl.id} className="card" onClick={() => applyTemplateById(tpl.id)}>
+                  <span className="ic">{tpl.icon}</span>
+                  <h3>{t(tpl.nameKey as any)}</h3>
+                  <p>{t(tpl.descKey as any)}</p>
+                </button>))}
+            </div>
+          </div>}
+          {leftTab === 'Stickers' && <div>
+            <h3>{t('stickersTitle')}</h3>
+            <p className="muted">{t('stickersNote')}</p>
+            <div className="row">
+              {STICKER_LIBRARY.map(d => (
+                <button key={d.id} title={t(d.labelKey as any)} style={{ fontSize: 20 }}
+                  onClick={() => addSticker(d.id)}>{d.glyph}</button>))}
+            </div>
+            <label className="row">{t('stkUpload')}
+              <input type="file" accept="image/*" onChange={e => {
+                const f = e.target.files?.[0]; if (!f) return;
+                const url = URL.createObjectURL(f);
+                const img = new Image(); img.src = url;
+                const st = newSticker('custom', playhead, url);
+                stickerImagesRef.current.set(st.id, img);
+                patch({ stickers: [...ed.stickers, st] }); setSelSticker(st.id);
+              }} /></label>
+            <p className="muted">{t('stkPlaced', { n: ed.stickers.length })}</p>
+            {ed.stickers.map(st => (
+              <div key={st.id} className="list-item" style={selSticker === st.id ? { borderColor: '#ff7ac0' } : undefined}
+                onClick={() => setSelSticker(st.id)}>
+                <b>{st.imageUrl ? '🖼️' : st.glyph}</b> <small>{fmt(st.start)} → {fmt(st.end)}</small>
+                <div className="row">
+                  <label>{t('stkStart')}<input type="number" step={0.1} min={0} value={st.start.toFixed(1)} style={{ width: 64 }}
+                    onChange={e => updateSticker(st.id, { start: +e.target.value })} /></label>
+                  <label>{t('stkEnd')}<input type="number" step={0.1} min={0} value={st.end.toFixed(1)} style={{ width: 64 }}
+                    onChange={e => updateSticker(st.id, { end: +e.target.value })} /></label>
+                  <label>{t('stkScale')}<input type="range" min={0.3} max={3} step={0.1} value={st.scale}
+                    onChange={e => updateSticker(st.id, { scale: +e.target.value })} /></label>
+                  <label>{t('stkRotation')}<input type="range" min={-180} max={180} step={5} value={st.rotation}
+                    onChange={e => updateSticker(st.id, { rotation: +e.target.value })} /></label>
+                  <label>{t('stkAnimation')}<select value={st.animation}
+                    onChange={e => updateSticker(st.id, { animation: e.target.value as StickerItem['animation'] })}>
+                    <option value="none">{t('stkAnimNone')}</option>
+                    <option value="pop">{t('stkAnimPop')}</option>
+                    <option value="fade">{t('stkAnimFade')}</option>
+                    <option value="slide-up">{t('stkAnimSlide')}</option>
+                    <option value="bounce">{t('stkAnimBounce')}</option>
+                  </select></label>
+                  <button onClick={() => patch({ stickers: ed.stickers.filter(x => x.id !== st.id) })}>{t('delete')}</button>
+                </div>
+              </div>))}
+          </div>}
+          {leftTab === 'Background' && <div>
+            <h3>{t('bgTitle')}</h3>
+            <div className="row">
+              <button className={ed.background.mode === 'none' ? 'primary' : ''}
+                onClick={() => patchQuiet({ background: { ...ed.background, mode: 'none' } })}>{t('bgModeNone')}</button>
+              <button className={ed.background.mode === 'chroma' ? 'primary' : ''}
+                onClick={() => patchQuiet({ background: { ...ed.background, mode: 'chroma' } })}>{t('bgModeChroma')}</button>
+              <button className={ed.background.mode === 'ai' ? 'primary' : ''}
+                onClick={enableAiBackground}>{t('bgModeAi')}</button>
+            </div>
+            <p className="muted">{t('bgAiNote')}</p>
+            {bgStatus && <p className="muted">{bgStatus}</p>}
+            {ed.background.mode === 'chroma' && <>
+              <div className="row">
+                <button onClick={() => patchQuiet({ background: { ...ed.background, keyColor: '#00b140' } })}>{t('bgKeyGreen')}</button>
+                <button onClick={() => patchQuiet({ background: { ...ed.background, keyColor: '#0047bb' } })}>{t('bgKeyBlue')}</button>
+                <label>{t('bgKeyColor')}<input type="color" value={ed.background.keyColor}
+                  onChange={e => patchQuiet({ background: { ...ed.background, keyColor: e.target.value } })} /></label>
+              </div>
+              <label>{t('bgTolerance')} ({Math.round(ed.background.tolerance * 100)}%)
+                <input type="range" min={0.05} max={0.7} step={0.01} value={ed.background.tolerance}
+                  onChange={e => patchQuiet({ background: { ...ed.background, tolerance: +e.target.value } })} /></label>
+              <label>{t('bgFeather')} ({Math.round(ed.background.feather * 100)}%)
+                <input type="range" min={0} max={0.5} step={0.01} value={ed.background.feather}
+                  onChange={e => patchQuiet({ background: { ...ed.background, feather: +e.target.value } })} /></label>
+              <label>{t('bgSpill')} ({Math.round(ed.background.spill * 100)}%)
+                <input type="range" min={0} max={1} step={0.05} value={ed.background.spill}
+                  onChange={e => patchQuiet({ background: { ...ed.background, spill: +e.target.value } })} /></label>
+            </>}
+            {ed.background.mode !== 'none' && <>
+              <label>{t('bgReplacement')}
+                <select value={ed.background.replacement}
+                  onChange={e => patchQuiet({ background: { ...ed.background, replacement: e.target.value as BackgroundSettings['replacement'] } })}>
+                  <option value="transparent">{t('bgReplTransparent')}</option>
+                  <option value="color">{t('bgReplColor')}</option>
+                  <option value="blur">{t('bgReplBlur')}</option>
+                  <option value="image">{t('bgReplImage')}</option>
+                </select></label>
+              {ed.background.replacement === 'color' &&
+                <label>{t('bgColor')}<input type="color" value={ed.background.bgColor}
+                  onChange={e => patchQuiet({ background: { ...ed.background, bgColor: e.target.value } })} /></label>}
+              {ed.background.replacement === 'image' &&
+                <label className="row">{t('bgUploadImage')}
+                  <input type="file" accept="image/*" onChange={e => {
+                    const f = e.target.files?.[0]; if (!f) return;
+                    const url = URL.createObjectURL(f);
+                    const img = new Image(); img.src = url; bgImageRef.current = img;
+                    patchQuiet({ background: { ...ed.background, bgImageUrl: url } });
+                  }} /></label>}
+              <p className="muted">{t('bgChromaNote')}</p>
+            </>}
+            <h4>{t('reframeTitle')}</h4>
+            <p className="muted">{t('reframeNote')}</p>
+            <label>{t('reframeStrength')} ({Math.round(ed.background.reframeStrength * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={ed.background.reframeStrength}
+                onChange={e => patchQuiet({ background: { ...ed.background, reframeStrength: +e.target.value } })} /></label>
+            <div className="row">
+              <button className="primary" disabled={reframeBusy || !source} onClick={runAutoReframe}>{t('reframeRun')}</button>
+              {ed.background.reframeEnabled && <button onClick={disableReframe}>{t('reframeOff')}</button>}
+            </div>
+            {reframeStatus && <p className="muted">{reframeStatus}</p>}
+          </div>}
+          {leftTab === 'ASR' && <div>
+            <h3>{t('asrTitle')}</h3>
+            <div className="row">
+              <span className="badge ok">{asr.provider === 'local' ? t('localWhisperBadge', { model: asr.localModel, device: asr.localDevice }) : t('cloudBadge', { model: asr.cloudModel })}</span>
+              <button onClick={() => setView('settings')}>{t('changeInSettings')}</button>
+            </div>
+            <label>{t('spokenLanguage')}<select value={asr.languageMode} onChange={e => setAsr({ ...asr, languageMode: e.target.value as AsrSettings['languageMode'] })}>
+              {LANGUAGE_MODES.map(m => <option key={m.id} value={m.id}>{langModeLabel(t, m.id)}</option>)}</select></label>
+            <p className="muted">{langModeNote(t, asr.languageMode)}</p>
+            {asr.provider === 'local' && !desktop &&
+              <p className="muted"><span className="badge warn">{t('desktopRequired')}</span> {t('desktopRequiredBody')}</p>}
+            <div className="row">
+              <button className="primary" onClick={runTranscription} disabled={asrJob.running || !source}>
+                {asrJob.running ? t('transcribing') : t('transcribeBtn')}</button>
+              {asrJob.running && <button onClick={cancelTranscription}>{t('cancel')}</button>}
+              <button onClick={startDictation}>{t('experimentalDictation')}</button>
+            </div>
+            {!source && <p className="muted">{t('importVideoFirst')}</p>}
+            {(asrJob.running || asrJob.stage) && <div>
+              <progress value={asrJob.pct} max={100} />
+              <p className="muted">{localizeStage(t, asrJob.stage)} {asrJob.running ? t('elapsed', { pct: asrJob.pct, sec: asrElapsed }) : ''}</p>
+            </div>}
+            {asrJob.error && <p className="muted"><span className="badge warn">{t('asrError')}</span> {asrJob.error}</p>}
+            {transcript && <div className="list-item">
+              <b>{t('transcript')}</b> <span className="badge">{transcript.provider} · {transcript.model}</span>
+              <span className="badge">{t('detectedLanguage', { lang: transcript.language || t('unknown') })}
+                {transcript.languageProbability ? ` ${Math.round(transcript.languageProbability * 100)}%` : ''}</span>
+              <span className="badge">{t('segmentsWords', { seg: transcript.segments.length, words: transcript.words.length })}</span>
+              <span className="badge warn">{t('cuesNeedReview', { n: ed.cues.filter(c => c.lowConfidence).length })}</span>
+              <p style={{ margin: '6px 0' }}>{transcript.text}</p>
+              <div className="row">
+                <button onClick={() => { setLeftTab('Subtitles'); setReviewOnly(true); }}>{t('reviewLowConf')}</button>
+                <button onClick={() => download('transcript.json', new Blob([JSON.stringify(transcript, null, 2)], { type: 'application/json' }))}>{t('downloadTranscriptJson')}</button>
+              </div>
+            </div>}
+            {suggestions.filter(x => !dismissedSug.has(x.id)).length > 0 && <div>
+              <h4>{t('suggestionsTitle')}</h4>
+              <p className="muted">{t('suggestionsNote')}</p>
+              {suggestions.filter(x => !dismissedSug.has(x.id)).slice(0, 40).map(sug => (
+                <div key={sug.id} className="list-item">
+                  <span className="badge">{suggestionKindLabel(t, sug.kind)}</span> <b>{sug.text}</b> <small>{fmt(sug.start)} → {fmt(sug.end)}</small>
+                  <br /><small>{suggestionReason(t, sug.kind, sug.text)}</small>
+                  <div className="row">
+                    <button onClick={() => auditionRange(sug.start, sug.end)}>{t('audition')}</button>
+                    <button onClick={() => applySuggestionCut(sug)}>{t('applyCut')}</button>
+                    <button onClick={() => setDismissedSug(prev => new Set(prev).add(sug.id))}>{t('dismiss')}</button>
+                  </div>
+                </div>))}
+            </div>}
+          </div>}
+        </div>
+
+        <div className="stage">
+          <div className="frame" style={{ width: frameW, height: frameH }}>
+            {source ? <>
+              <div style={{ width: '100%', height: '100%', transform: `scale(${transform.scale}) translate(${transform.x}px, ${transform.y}px)`, ...transitionStyle,
+                filter: [filterCss(ed.filter), beautyCss(ed.beauty)].filter(Boolean).join(' ') || undefined,
+                opacity: fadeAlpha(ed.filter, playhead, total) }}>
+                <video ref={videoRef} className="main" src={source.url} onTimeUpdate={onTimeUpdate}
+                  style={ed.background.mode !== 'none' ? { opacity: 0 } : undefined}
+                  onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} playsInline />
+              </div>
+              {ed.background.mode !== 'none' &&
+                <canvas ref={bgCanvasRef} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }} />}
+              {beautyActive(ed.beauty) && ed.beauty.smoothing > 0 &&
+                <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none',
+                  backdropFilter: `blur(${(ed.beauty.smoothing * 2.2).toFixed(1)}px) brightness(${(1 + ed.beauty.brighten * 0.06).toFixed(3)})`,
+                  opacity: ed.beauty.smoothing * 0.65 }} />}
+              {ed.filter.vignette > 0 &&
+                <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none',
+                  background: `radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,${(ed.filter.vignette * 0.75).toFixed(2)}) 100%)` }} />}
+              {ed.stickers.filter(st => stickerActiveAt(st, playhead)).map(st => {
+                const ent = stickerEntrance(st, playhead);
+                return <div key={st.id} className="sticker-overlay"
+                  style={{ left: `${st.x}%`, top: `${st.y + ent.dyPct}%`, opacity: ent.opacity,
+                    transform: `translate(-50%,-50%) scale(${st.scale * ent.scaleMul}) rotate(${st.rotation}deg)`,
+                    outline: selSticker === st.id ? '1.5px dashed #ff7ac0' : 'none' }}
+                  onPointerDown={e => {
+                    setSelSticker(st.id);
+                    const frame = (e.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
+                    const move = (ev: PointerEvent) => updateSticker(st.id, {
+                      x: Math.min(98, Math.max(2, (ev.clientX - frame.left) / frame.width * 100)),
+                      y: Math.min(98, Math.max(2, (ev.clientY - frame.top) / frame.height * 100)),
+                    });
+                    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+                    window.addEventListener('pointermove', move);
+                    window.addEventListener('pointerup', up);
+                  }}>
+                  {st.imageUrl ? <img src={st.imageUrl} alt="" style={{ width: 72, height: 72, objectFit: 'contain' }} />
+                    : <span style={{ fontSize: 54, lineHeight: 1 }}>{st.glyph}</span>}
+                </div>;
+              })}
+              {(() => { const pip = media.find(m => m.id === pipId); return pip ? (pip.kind === 'image'
+                ? <img className="pip" src={pip.url} alt="" /> : <video className="pip" src={pip.url} autoPlay muted loop />) : null; })()}
+              {activeCue && <div className="subtitle" style={{ bottom: `${ed.subBottom}%`, fontSize: ed.subSize, color: ed.subColor }}>{renderActiveCue()}</div>}
+            </> : <div style={{ padding: 30, textAlign: 'center' }} className="muted">
+              <p style={{ fontSize: 40 }}>🎬</p><p>{t('importToBegin')}<br />{t('shareProject')}</p>
+              <input type="file" accept="video/*" onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} /></div>}
+          </div>
+          <div className="controls">
+            <button onClick={() => seek(0)}>⏮</button>
+            <button className="primary" onClick={togglePlay} disabled={!source}>{playing ? t('pauseBtn') : t('playBtn')}</button>
+            <span>{fmt(playhead)} / {fmt(total)}</span>
+            <input type="range" min={0} max={Math.max(0.1, total)} step={0.05} value={playhead} style={{ width: 220 }}
+              onChange={e => seek(+e.target.value)} />
+            <label>{t('volume')}<input type="range" min={0} max={1} step={0.05} value={volume}
+              onChange={e => { setVolume(+e.target.value); if (videoRef.current) videoRef.current.volume = +e.target.value; }} /></label>
+            <button onClick={() => videoRef.current?.requestFullscreen?.()}>{t('fullscreen')}</button>
+            {(['9:16', '16:9', '1:1'] as Aspect[]).map(a =>
+              <button key={a} className={ed.aspect === a ? 'primary' : ''} onClick={() => patch({ aspect: a })}>{a}</button>)}
+          </div>
+          {notice && <p className="muted" style={{ maxWidth: 640, textAlign: 'center' }}>{notice}</p>}
+          {busy && <p className="muted">{busy}</p>}
+        </div>
+
+        <div className="panel right">
+          <div className="tabs">{([['Quick', t('tabQuick')], ['Silence', t('tabSilence')], ['Effects', t('tabEffects')], ['Audio', t('tabAudio')], ['Keyframes', t('tabKeyframes')], ['Clip', t('tabClip')], ['Export', t('tabExport')]] as [string, string][]).map(([id, label]) =>
+            <button key={id} className={rightTab === id ? 'on' : ''} onClick={() => setRightTab(id)}>{label}</button>)}</div>
+          {rightTab === 'Quick' && <div>
+            <h3>{t('quickEdit')}</h3>
+            <p className="muted">{t('quickBody')}</p>
+            <h4>{t('quickStep1')}</h4>
+            <div className="row">{Object.entries(PRESETS).map(([k, p]) =>
+              <button key={k} onClick={() => setSilParams({ thresholdDb: p.thresholdDb, minSilence: p.minSilence, prePadding: p.prePadding, postPadding: p.postPadding })}>{presetLabel(t, k)}</button>)}</div>
+            <div className="row"><button className="primary" onClick={analyzeSilence}>{t('analyzeSilences')}</button>
+              <button onClick={applySilenceCuts} disabled={!silResult}>{t('applyCuts')}</button></div>
+            {silResult && <p className="muted">{t('gapsFound', { n: silResult.silence.length, sec: savedSec.toFixed(1) })}</p>}
+            <h4>{t('quickStep2')}</h4>
+            <div className="row">{([[t('tplBoldYellow'), '#ffe600', 36], [t('tplCleanWhite'), '#ffffff', 28], [t('tplNeonPink'), '#ff7ac0', 34]] as [string, string, number][]).map(([n, c, sz]) =>
+              <button key={n} onClick={() => { patch({ subColor: c, subSize: sz }); setLeftTab('Subtitles'); }}>{n}</button>)}</div>
+            <p className="muted">{t('quickAsrNote')}</p>
+            <button onClick={() => setLeftTab('ASR')}>{t('openAsrTab')}</button>
+            <h4>{t('quickStep3')}</h4>
+            <button onClick={() => { if (!peaks.length) { setNotice(t('importForAudio')); return; }
+              const loud = peaks.map((p, i) => ({ p, t: source ? i / peaks.length * source.duration : 0 })).filter(x => x.p > 0.82).slice(0, 6);
+              patch({ keyframes: loud.flatMap((x, i) => [{ id: uid(), time: Math.max(0, x.t - 0.4), scale: 1, x: 0, y: 0 }, { id: uid(), time: x.t, scale: 1.15, x: 0, y: 0 }]) });
+              setNotice(t('zoomAdded', { n: loud.length })); }}>{t('recommendZoom')}</button>
+            <h4>{t('quickStep4')}</h4>
+            <button className="primary" onClick={() => setRightTab('Export')}>{t('goExport')}</button>
+          </div>}
+          {rightTab === 'Silence' && <div>
+            {!qikouOpen && <button className="primary" onClick={() => setQikouOpen(true)}>{t('qikouOpen')}</button>}
+            {qikouOpen && <div className="qikou-card">
+              <div className="qikou-head"><span className="qikou-scissors">✂️</span>
+                <div><h3 style={{ margin: 0 }}>{t('qikouTitle')}</h3>
+                <p className="muted" style={{ margin: '4px 0 0' }}>{t('qikouSubtitle')}</p></div>
+              </div>
+              {([
+                { label: t('qikouMinPause'), hint: t('qikouMinPauseHint'), value: ed.qikou.minPauseSec,
+                  display: t('qikouSeconds', { v: ed.qikou.minPauseSec.toFixed(2) }),
+                  min: 0.2, max: 2.5, step: 0.05, def: 0.8,
+                  set: (v: number) => setQikou({ minPauseSec: v }) },
+                { label: t('qikouPadding'), hint: t('qikouPaddingHint'), value: ed.qikou.breathingPaddingSec,
+                  display: t('qikouSeconds', { v: ed.qikou.breathingPaddingSec.toFixed(2) }),
+                  min: 0, max: 0.6, step: 0.01, def: 0.15,
+                  set: (v: number) => setQikou({ breathingPaddingSec: v }) },
+                { label: t('qikouSensitivity'), hint: t('qikouSensitivityHint'), value: ed.qikou.noiseSensitivity,
+                  display: `${ed.qikou.noiseSensitivity}%`,
+                  min: 0, max: 100, step: 1, def: 65,
+                  set: (v: number) => setQikou({ noiseSensitivity: v }) },
+              ]).map(row => (
+                <div key={row.label} className="qikou-row">
+                  <div className="qikou-row-head"><span>{row.label}</span><b>{row.display}</b></div>
+                  <div className="qikou-slider">
+                    <button aria-label="-" onClick={() => row.set(Math.max(row.min, +(row.value - row.step).toFixed(3)))}>−</button>
+                    <input type="range" min={row.min} max={row.max} step={row.step} value={row.value}
+                      onChange={e => row.set(+e.target.value)} />
+                    <button aria-label="+" onClick={() => row.set(Math.min(row.max, +(row.value + row.step).toFixed(3)))}>+</button>
+                    <button title={t('qikouReset')} onClick={() => row.set(row.def)}>↺</button>
+                  </div>
+                  <p className="muted qikou-hint">{row.hint}</p>
+                </div>))}
+              <label className="row" style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+                <input type="checkbox" checked={ed.qikou.syncSubtitleGaps} style={{ marginTop: 3 }}
+                  onChange={e => setQikou({ syncSubtitleGaps: e.target.checked })} />
+                <span>{t('qikouSyncSubs')}<br /><small className="muted">{t('qikouSyncSubsHint')}</small></span>
+              </label>
+              <details className="qikou-davinci" open={ed.qikou.davinciEnabled}
+                onToggle={e => setQikou({ davinciEnabled: (e.target as HTMLDetailsElement).open })}>
+                <summary>{t('qikouDavinci')}</summary>
+                <p className="muted">{t('qikouDavinciHint')}</p>
+                <div className="row">
+                  <label>{t('qikouThresholdDb')}
+                    <input type="number" step={1} min={-70} max={-10} style={{ width: 84 }}
+                      value={ed.qikou.thresholdDbOverride ?? ''} placeholder="—"
+                      onChange={e => setQikou({ thresholdDbOverride: e.target.value === '' ? null : +e.target.value })} /></label>
+                  <label>{t('qikouPreFrames')}
+                    <input type="number" step={1} min={0} max={120} style={{ width: 84 }}
+                      value={ed.qikou.preRollFrames ?? ''} placeholder="—"
+                      onChange={e => setQikou({ preRollFrames: e.target.value === '' ? null : +e.target.value })} /></label>
+                  <label>{t('qikouPostFrames')}
+                    <input type="number" step={1} min={0} max={120} style={{ width: 84 }}
+                      value={ed.qikou.postRollFrames ?? ''} placeholder="—"
+                      onChange={e => setQikou({ postRollFrames: e.target.value === '' ? null : +e.target.value })} /></label>
+                  <label>{t('qikouMinClipFrames')}
+                    <input type="number" step={1} min={0} max={300} style={{ width: 84 }}
+                      value={ed.qikou.minClipFrames ?? ''} placeholder="—"
+                      onChange={e => setQikou({ minClipFrames: e.target.value === '' ? null : +e.target.value })} /></label>
+                  <label>{t('qikouFps')}
+                    <input type="number" step={1} min={12} max={120} style={{ width: 84 }}
+                      value={ed.qikou.fps}
+                      onChange={e => setQikou({ fps: +e.target.value || 30 })} /></label>
+                </div>
+              </details>
+              {qikouAnalysis && qikouAnalysis.silence.length > 0 &&
+                <p className="muted">{t('qikouResult', { n: qikouAnalysis.silence.length, sec: qikouAnalysis.savedSec.toFixed(1), floor: qikouAnalysis.noiseFloorDb.toFixed(0), thr: qikouAnalysis.thresholdDb.toFixed(0) })}</p>}
+              <div className="qikou-footer">
+                <button onClick={() => setQikouOpen(false)}>{t('qikouClose')}</button>
+                <span style={{ flex: 1 }} />
+                <button onClick={analyzeQikouRun}>{t('qikouReanalyze')}</button>
+                <button className="qikou-primary" onClick={applyQikou} disabled={!qikouAnalysis?.silence.length}>{t('qikouApply')}</button>
+              </div>
+            </div>}
+            <h3>{t('silenceTitle')}</h3>
+            <p className="muted">{t('silenceBody')}</p>
+            <div className="row">{Object.entries(PRESETS).map(([k, p]) =>
+              <button key={k} title={presetDesc(t, k)} onClick={() => setSilParams({ thresholdDb: p.thresholdDb, minSilence: p.minSilence, prePadding: p.prePadding, postPadding: p.postPadding })}>{presetLabel(t, k)}</button>)}</div>
+            <label>{t('thresholdLabel', { db: silParams.thresholdDb })}<input type="range" min={-60} max={-20} step={1} value={silParams.thresholdDb}
+              onChange={e => setSilParams({ ...silParams, thresholdDb: +e.target.value })} /></label>
+            <label>{t('minSilenceLabel', { sec: silParams.minSilence.toFixed(2) })}<input type="range" min={0.15} max={2} step={0.05} value={silParams.minSilence}
+              onChange={e => setSilParams({ ...silParams, minSilence: +e.target.value })} /></label>
+            <label>{t('prePaddingLabel', { sec: silParams.prePadding.toFixed(2) })}<input type="range" min={0} max={0.6} step={0.01} value={silParams.prePadding}
+              onChange={e => setSilParams({ ...silParams, prePadding: +e.target.value })} /></label>
+            <label>{t('postPaddingLabel', { sec: silParams.postPadding.toFixed(2) })}<input type="range" min={0} max={0.6} step={0.01} value={silParams.postPadding}
+              onChange={e => setSilParams({ ...silParams, postPadding: +e.target.value })} /></label>
+            <div className="row"><button className="primary" onClick={analyzeSilence}>{t('oneClickAnalyze')}</button>
+              <button onClick={applySilenceCuts} disabled={!silResult}>{t('applyCuts')}</button>
+              <button onClick={undo}>{t('undoPlain')}</button></div>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={skipRemoved} onChange={e => setSkipRemoved(e.target.checked)} />
+              {t('skipRemoved')}</label>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={protectEndings} onChange={e => setProtectEndings(e.target.checked)} />
+              {t('protectEndings')}</label>
+            {protectEndings && !transcript && <p className="muted">{t('protectNote')}</p>}
+            {silResult && <div><p className="muted">{t('silenceStats', { n: silResult.silence.length })} <b>{savedSec.toFixed(1)}s</b></p>
+              {silResult.silence.slice(0, 30).map((s, i) => <div key={i} className="list-item">
+                🔇 {fmt(s.start)} → {fmt(s.end)} <small>({(s.end - s.start).toFixed(2)}s)</small>
+                <button style={{ float: 'right' }} onClick={() => { if (videoRef.current) { videoRef.current.currentTime = Math.max(0, s.start - 1); videoRef.current.play(); } }}>{t('auditionPlain')}</button></div>)}</div>}
+            <p className="muted">{t('silenceFooter')}</p>
+          </div>}
+          {rightTab === 'Effects' && <div>
+            <h3>{t('effectsTitle')}</h3>
+            <label>{t('filterPreset')}
+              <select value={ed.filter.preset}
+                onChange={e => patchQuiet({ filter: applyFilterPreset(ed.filter, e.target.value) })}>
+                {([['none', t('fpNone')], ['clean', t('fpClean')], ['vivid', t('fpVivid')], ['warm', t('fpWarm')],
+                  ['cool', t('fpCool')], ['mono', t('fpMono')], ['cinematic', t('fpCinematic')], ['soft', t('fpSoft')]] as [string, string][])
+                  .map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select></label>
+            {([
+              ['brightness', t('fxBrightness'), 0.5, 1.5, 0.01],
+              ['contrast', t('fxContrast'), 0.5, 1.5, 0.01],
+              ['saturation', t('fxSaturation'), 0, 2, 0.01],
+              ['temperature', t('fxTemperature'), -50, 50, 1],
+              ['sharpness', t('fxSharpness'), -50, 50, 1],
+              ['vignette', t('fxVignette'), 0, 1, 0.05],
+              ['fadeIn', t('fxFadeIn'), 0, 3, 0.1],
+              ['fadeOut', t('fxFadeOut'), 0, 3, 0.1],
+            ] as [keyof FilterSettings, string, number, number, number][]).map(([key, label, min, max, step]) => (
+              <label key={key}>{label} ({typeof ed.filter[key] === 'number' ? (ed.filter[key] as number).toFixed(step < 1 ? 2 : 0) : ed.filter[key]})
+                <input type="range" min={min} max={max} step={step} value={ed.filter[key] as number}
+                  onChange={e => patchQuiet({ filter: { ...ed.filter, [key]: +e.target.value, preset: 'custom' } })} /></label>))}
+            <p className="muted">{t('effectsNote')}</p>
+            <h4>{t('beautyTitle')}</h4>
+            <p className="muted">{t('beautyNote')}</p>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={ed.beauty.enabled}
+                onChange={e => patchQuiet({ beauty: { ...ed.beauty, enabled: e.target.checked } })} />
+              {t('beautyBeforeAfter')}</label>
+            {([
+              ['smoothing', t('beautySmoothing')],
+              ['brighten', t('beautyBrighten')],
+              ['warm', t('beautyWarm')],
+              ['glow', t('beautyGlow')],
+            ] as [keyof BeautySettings, string][]).map(([key, label]) => (
+              <label key={key}>{label} ({Math.round((ed.beauty[key] as number) * 100)}%)
+                <input type="range" min={0} max={1} step={0.05} value={ed.beauty[key] as number}
+                  onChange={e => patchQuiet({ beauty: { ...ed.beauty, [key]: +e.target.value } })} /></label>))}
+          </div>}
+          {rightTab === 'Audio' && <div>
+            <h3>{t('audioTitle')}</h3>
+            <p className="muted">{t('audioNote')}</p>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={ed.audioFx.enabled}
+                onChange={e => { if (e.target.checked && !source) { setNotice(t('audioNeedImport')); return; } setAudioFx({ enabled: e.target.checked }); }} />
+              {t('audioAB')}</label>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={ed.audioFx.highPass}
+                onChange={e => setAudioFx({ highPass: e.target.checked })} />
+              {t('audioHighPass')}</label>
+            <label>{t('audioHum')}
+              <select value={ed.audioFx.humNotch} onChange={e => setAudioFx({ humNotch: +e.target.value as 0 | 50 | 60 })}>
+                <option value={0}>{t('audioHumOff')}</option>
+                <option value={50}>50 Hz</option>
+                <option value={60}>60 Hz</option>
+              </select></label>
+            <label>{t('audioNoiseReduction')} ({Math.round(ed.audioFx.noiseReduction * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.noiseReduction}
+                onChange={e => setAudioFx({ noiseReduction: +e.target.value })} /></label>
+            <label>{t('audioVoicePreset')}
+              <select value={ed.audioFx.voicePreset}
+                onChange={e => setAudioFx({ voicePreset: e.target.value as AudioFxSettings['voicePreset'] })}>
+                <option value="none">{t('vpNone')}</option>
+                <option value="clear">{t('vpClear')}</option>
+                <option value="warm">{t('vpWarm')}</option>
+                <option value="broadcast">{t('vpBroadcast')}</option>
+              </select></label>
+            <label>{t('audioCompressor')} ({Math.round(ed.audioFx.compressor * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.compressor}
+                onChange={e => setAudioFx({ compressor: +e.target.value })} /></label>
+            <label>{t('audioDeEsser')} ({Math.round(ed.audioFx.deEsser * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.deEsser}
+                onChange={e => setAudioFx({ deEsser: +e.target.value })} /></label>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={ed.audioFx.normalize}
+                onChange={e => setAudioFx({ normalize: e.target.checked })} />
+              {t('audioNormalize')}</label>
+            <label>{t('audioTarget')} ({ed.audioFx.targetLoudnessDb} dB)
+              <input type="range" min={-24} max={-8} step={1} value={ed.audioFx.targetLoudnessDb}
+                onChange={e => setAudioFx({ targetLoudnessDb: +e.target.value })} /></label>
+            <button onClick={measureLoudness}>{t('audioMeasure')}</button>
+            <label>{t('audioDucking')} ({Math.round(ed.audioFx.bgmDucking * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.bgmDucking}
+                onChange={e => setAudioFx({ bgmDucking: +e.target.value })} /></label>
+            <p className="muted">{t('audioDuckingNote')}</p>
+          </div>}
+          {rightTab === 'Keyframes' && <div>
+            <h3>{t('keyframesTitle')}</h3>
+            <div className="row">{([[t('zoomNormal'), 1], [t('zoomSlight'), 1.1], [t('zoomMedium'), 1.15], [t('zoomStrong'), 1.2]] as [string, number][]).map(([n, sc]) =>
+              <button key={n} onClick={() => addKeyframe(sc)}>{n}</button>)}</div>
+            <p className="muted">{t('keyframesNote')}</p>
+            <label>{t('scaleAtPlayhead', { pct: Math.round(transform.scale * 100) })}<input type="range" min={1} max={1.6} step={0.01} value={transform.scale}
+              onChange={e => addKeyframe(+e.target.value, transform.x, transform.y)} /></label>
+            <label>{t('xOffset')}<input type="range" min={-120} max={120} value={transform.x} onChange={e => addKeyframe(transform.scale, +e.target.value, transform.y)} /></label>
+            <label>{t('yOffset')}<input type="range" min={-120} max={120} value={transform.y} onChange={e => addKeyframe(transform.scale, transform.x, +e.target.value)} /></label>
+            {[...ed.keyframes].sort((a, b) => a.time - b.time).map(k => <div key={k.id} className="list-item">
+              ◆ {fmt(k.time)} · {Math.round(k.scale * 100)}% · x{k.x} y{k.y}
+              <button style={{ float: 'right' }} onClick={() => patch({ keyframes: ed.keyframes.filter(x => x.id !== k.id) })}>{t('delete')}</button></div>)}
+            <p className="muted">{t('faceTrackingNote')}</p>
+          </div>}
+          {rightTab === 'Clip' && <div>
+            <h3>{t('clipProperties')}</h3>
+            {sel ? <div>
+              <p className="muted">{sel.name}<br />{t('sourceRange', { from: fmt(sel.in), to: fmt(sel.out), sec: (sel.out - sel.in).toFixed(2) })}</p>
+              <label>{t('trimIn')}<input type="number" step={0.1} min={0} value={sel.in.toFixed(2)}
+                onChange={e => updateClip(sel.id, { in: Math.min(+e.target.value, sel.out - 0.1) })} /></label>
+              <label>{t('trimOut')}<input type="number" step={0.1} value={sel.out.toFixed(2)}
+                onChange={e => updateClip(sel.id, { out: Math.max(+e.target.value, sel.in + 0.1) })} /></label>
+              <label>{t('transition')}<select value={sel.transition} onChange={e => updateClip(sel.id, { transition: e.target.value })}>
+                {TRANSITIONS.map(tr => <option key={tr} value={tr}>{transitionLabel(t, tr)}</option>)}</select></label>
+              <div className="row"><button onClick={() => moveClip(sel.id, -1)}>{t('moveLeft')}</button>
+                <button onClick={() => moveClip(sel.id, 1)}>{t('moveRight')}</button>
+                <button onClick={() => deleteClip(sel.id)}>{t('deleteClip')}</button></div>
+            </div> : <p className="muted">{t('clipHint')}</p>}
+            <h4>{t('projectFile')}</h4>
+            <div className="row">
+              <button onClick={() => download(`${projectName}.project.json`, new Blob([JSON.stringify({ projectId, projectName, createdAt, ed }, null, 2)], { type: 'application/json' }))}>{t('exportProjectJson')}</button>
+              <label>{t('importJson')}<input type="file" accept=".json" onChange={async e => { const f = e.target.files?.[0]; if (!f) return;
+                const j = JSON.parse(await f.text()); setProjectName(j.projectName || t('importedProject')); patch(mergeEditable(j.ed)); }} /></label>
+            </div>
+          </div>}
+          {rightTab === 'Export' && <div>
+            <h3>{t('exportTitle')}</h3>
+            <p className="muted">{t('exportBody', { aspect: ed.aspect })}</p>
+            <div className="row"><button className="primary" onClick={exportWebM} disabled={exporting || !source}>{t('exportWebm')}</button>
+              {exporting && <button onClick={() => { cancelExportRef.current = true; }}>{t('cancel')}</button>}</div>
+            {exporting && <progress value={exportPct} max={100} />}
+            {exportUrl && <div className="list-item"><video src={exportUrl} controls style={{ width: '100%' }} />
+              <a href={exportUrl} download={`${projectName}.webm`}><button className="primary">{t('downloadWebm')}</button></a></div>}
+            <h4>{t('desktopMp4Title')}</h4>
+            <p className="muted">{t('desktopMp4Body')}</p>
+            {ffmpegCmd && <><textarea readOnly rows={5} style={{ width: '100%' }} value={ffmpegCmd} />
+              <button onClick={() => navigator.clipboard?.writeText(ffmpegCmd)}>{t('copyFfmpeg')}</button></>}
+          </div>}
+        </div>
+      </div>
+
+      <div className="timeline">
+        <div className="row" style={{ margin: 0 }}>
+          <b>{t('timeline')}</b><span className="badge">{t('clipsCount', { n: ed.clips.length })}</span><span className="badge">{fmt(total)}</span>
+          <button onClick={splitAtPlayhead}>{t('splitAtPlayhead')}</button>
+          <button onClick={() => sel && deleteClip(sel.id)} disabled={!sel}>{t('deleteSelected')}</button>
+          <label style={{ flexDirection: 'row', alignItems: 'center' }}>{t('zoomLabel')}<input type="range" min={8} max={140} value={pxPerSec} onChange={e => setPxPerSec(+e.target.value)} /></label>
+          <span className="muted">{t('timelineHint')}</span>
+        </div>
+        <div className="track" style={{ width: Math.max(600, total * pxPerSec) }}
+          onClick={e => { const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect(); seek((e.clientX - r.left) / pxPerSec); }}>
+          {ed.clips.map((c, i) => {
+            const slice = source && peaks.length ? peaks.slice(Math.floor(c.in / source.duration * peaks.length), Math.ceil(c.out / source.duration * peaks.length)) : [];
+            const bars = slice.filter((_, j) => j % Math.max(1, Math.floor(slice.length / 60)) === 0);
+            return <div key={c.id} className={`clip ${selClip === c.id ? 'sel' : ''}`}
+              style={{ left: clipStarts[i] * pxPerSec, width: Math.max(24, (c.out - c.in) * pxPerSec) }}
+              onClick={e => { e.stopPropagation(); setSelClip(c.id); seek(clipStarts[i]); }}>
+              <div className="wave">{bars.map((p, j) => <i key={j} style={{ height: `${Math.max(8, p * 100)}%` }} />)}</div>
+              <span style={{ position: 'relative' }}>{i + 1}. {fmt(c.in)}–{fmt(c.out)}{c.transition !== 'None' ? ` · ${transitionLabel(t, c.transition)}` : ''}</span>
+            </div>;
+          })}
+          <div className="playhead" style={{ left: playhead * pxPerSec }} />
+        </div>
+        <div className="track" style={{ height: 34, width: Math.max(600, total * pxPerSec) }}>
+          {ed.cues.map(c => { const tt = sourceToTimeline(c.start); if (tt === null) return null;
+            return <div key={c.id} className="clip" style={{ left: tt * pxPerSec, width: Math.max(20, (c.end - c.start) * pxPerSec), height: 22, top: 5, background: c.lowConfidence ? '#5a3a12' : '#14402a', borderColor: c.lowConfidence ? '#c98a2a' : '#2a8a5a' }}
+            onClick={() => seek(tt)}>💬 {c.text.slice(0, 24)}</div>; })}
+          {ed.placements.map(p => <div key={p.id} className="clip" style={{ left: p.start * pxPerSec, width: 70, height: 22, top: 5, background: '#5a3a12', borderColor: '#c98a2a' }}
+            onClick={() => seek(p.start)}>🔊 {p.name.slice(0, 14)}</div>)}
+          <div className="playhead" style={{ left: playhead * pxPerSec }} />
+        </div>
+        {ed.stickers.length > 0 && <div className="track" style={{ height: 30, width: Math.max(600, total * pxPerSec) }}>
+          {ed.stickers.map(st => <div key={st.id} className="clip"
+            style={{ left: st.start * pxPerSec, width: Math.max(24, (st.end - st.start) * pxPerSec), height: 20, top: 5, background: '#3a2a5a', borderColor: '#b18cff' }}
+            onClick={() => { setSelSticker(st.id); seek(st.start); }}>{st.imageUrl ? '🖼️' : st.glyph}</div>)}
+          <div className="playhead" style={{ left: playhead * pxPerSec }} />
+        </div>}
+      </div>
+    </div>
+  </div>);
+}

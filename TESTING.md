@@ -1,0 +1,111 @@
+# Testing — actual results (2026-12-14, Linux VM: Node v24.22.1, npm 10.9.4, FFmpeg 8.1.2, no GPU)
+
+## Commands run
+- `npm install --ignore-scripts --no-audit --no-fund` — succeeded (~89s; `--ignore-scripts` skips Electron binary download on this VM; on Windows run plain `npm install`).
+- `npm test` (vitest) — **7/7 tests passed** in 780ms:
+  - Silence detection finds a 1.5s gap in synthetic tone, keeps speech, padding respected.
+  - Gentle preset keeps more audio than Aggressive.
+  - No false silence in continuous tone.
+  - SRT round-trip (timestamps + text), CRLF + multiline parsing.
+  - FFmpeg command builder emits concat/scale/libx264; heuristic category from filename.
+- `npm run build` (`tsc -b && vite build`) — **passed**. Output: `dist/index.html` 0.39 kB, CSS 4.25 kB, JS 184.05 kB (gzip 59.01 kB), built in 1.14s.
+- `npm run preview` smoke test — served on port 4173, `curl` returned **HTTP 200**.
+- Sample media generated with FFmpeg: `samples/sample-talking-with-silences.mp4` (8.0s, 720×1280, tone with silence at 2.0–3.5s and 5.5–6.5s) for manual silence-cut verification in the UI.
+
+## Not tested / not claimed
+- Electron desktop launch and Windows installer: **not built or tested** (no Windows in this environment). `electron/main.cjs` + electron-builder config are scaffolded.
+- MP4/FFmpeg export: command builder unit-tested only; spawning bundled FFmpeg from Electron is pending.
+- ASR transcription: no model connected; nothing to test. Browser dictation depends on the user's Chrome.
+- WebM export: implemented via canvas.captureStream + MediaRecorder; needs a manual check in Chrome/Edge (headless VM has no browser session). Audio routing via MediaElementSource may fall back to video-only in some browsers — the UI says so when it happens.
+- Long-video performance: audio decode is whole-file in memory; very long recordings may be slow (worker-based analysis is Phase 6).
+
+---
+
+# Phase 3 — ASR + subtitles (2026-12-14, same Linux VM, no GPU)
+
+## Real local ASR verification (actually run, not simulated)
+- Created `.venv-asr` (excluded from the source zip), `pip install faster-whisper edge-tts`
+  → faster-whisper 1.2.1 installed successfully.
+- Speech sample synthesis: edge-tts was **unreachable** from this VM
+  (`speech.platform.bing.com` SSL error), so the sample was synthesized locally with
+  **Piper TTS** (`en_US-amy-low`, an English voice reading a Taglish script — pronunciation of
+  Tagalog words is therefore imperfect; this is disclosed wherever the sample is referenced).
+  Script: “Kumusta kayo, welcome to my channel! Um, today pag-uusapan natin ang, ang sikreto
+  ng mabilis na pag-edit ng video. Sobrang dali lang nito, promise. Kung gusto mong matuto,
+  panoorin mo hanggang dulo.” → `samples/asr-sample-taglish.wav` (15.264s, 16kHz mono, 489KB).
+- **First sidecar run failed** after the tiny-model download (~51s wall including download):
+  `Transcription failed: open() got an unexpected keyword argument 'metadata_errors'` —
+  PyAV 19.1.0 is incompatible with faster-whisper 1.2.1 decoding. Fixed by pinning
+  `av==12.3.0` (now in `sidecar/requirements.txt` and all setup instructions).
+- **Second run succeeded** (model cached): wall 4.84s, sidecar-reported runtime 4.01s for
+  15.264s of audio on CPU int8 (≈3.8× realtime, tiny model, VAD on, Taglish prompt, auto language).
+  - Detected language: **en, probability 0.9654** (mixed speech + English TTS voice).
+  - Transcript: “Kumusta kayo, welcome to my channel! Um, today pag-uusapan natin ang ang
+    sikreto and jimabli's napa get it angi video. Sobrang dali lang nito, promise. Kung gusto
+    mong matuto, panorin mo hanging dulo.”
+  - Errors are exactly where Taglish gets hard: “ng mabilis na pag-edit ng” garbled,
+    “panoorin mo hanggang” → “panorin mo hanging”. Word timestamps + probabilities present
+    for all 34 words; 2 segments with avg_logprob −0.2916 / no_speech_prob 0.084.
+  - Full output saved to `samples/asr-sample-taglish.transcript.json`.
+- Forced `--language tl` on the same sample was **worse** (English TTS voice):
+  “Humas tokayo, welcome to my channel. Um, today, Pagusa Pan-Natin Ang, …” —
+  evidence for keeping Taglish mode on auto-detect + bilingual prompt.
+- `--check` verified: `{"ok": true, "python": "3.12.3", "fasterWhisper": "1.2.1", "cudaDevices": 0}`.
+
+## Commands run (Phase 3)
+- `npm test` (vitest) — **27/27 passed** (7 Phase 1/2 + 20 Phase 3):
+  language-mode mapping (tl/en/Taglish-auto/experimental), WAV encoder header + 48k→16k
+  resample, cloud verbose_json parsing fixture + invalid-response errors, cue splitting
+  (punctuation / pause gap / max chars / no-words fallback), confidence flagging thresholds,
+  EN+TL filler + phrase detection, repeat detection (incl. reduplication not flagged),
+  long-pause merge, sentence-ending protection, cue merge/split/offset, and the suggestion
+  pipeline + cue generation run against the **real** sample transcript JSON above
+  (finds the planted “um” filler and “ang ang” repeat).
+- `npm run build` (`tsc -b && vite build`) — **passed**: JS 205.26 kB (gzip 66.09 kB),
+  CSS 4.45 kB, built in 1.23s.
+- `npm run preview` smoke test — **HTTP 200**.
+- `node --check electron/main.cjs` / `preload.cjs` — syntax OK.
+  `python -m py_compile sidecar/asr_sidecar.py` — OK.
+
+## Not tested / not claimed (Phase 3)
+- Cloud ASR against a live paid endpoint: **not tested** (no API key available here).
+  Request building, WAV extraction, response parsing, error surfacing and cancel are
+  implemented and unit-tested with a fixture; Maria's key + endpoint are needed for a live check.
+- Electron desktop launch + local ASR through the UI: **not tested** (headless Linux VM,
+  Electron binary not installed). The sidecar itself is verified end-to-end from CLI;
+  IPC spawn/progress/cancel code is syntax-checked only. First real check happens on Windows.
+- Larger models (small/medium/large-v3) and CUDA path: not run here (no GPU; download sizes
+  in README are the published approximate sizes). Tiny-model quality on synthetic English-voiced
+  Taglish is **not** representative of small/large-v3 on real Filipino speech.
+- Windows installer: still configured only, must be built/tested on Windows.
+
+## Real-video ASR benchmark (2026-12-14)
+
+Three real talking videos from Maria (3:01 / 2:35 / 1:54, 1080x1920) transcribed with
+faster-whisper CPU int8, word timestamps + VAD, auto language detection, models
+tiny/base/small. Speech turned out to be Tagalog (videos 1-2) and Spanish (video 3)
+despite Chinese titles; all models detected the language correctly. Mean word
+probability: tiny 0.51-0.81, base 0.68-0.86, small 0.81-0.90. Small is the first
+model whose Tagalog output is usable as subtitles (proper nouns like Diyos/Biblia
+still err); tiny is not usable. Runtime on this 4-CPU VM: tiny ~9-11x realtime,
+base ~2-6x, small ~0.7-2.3x. Taglish prompt mode on video 2 (small) matched
+auto-detect. Videos are tightly edited dubs: silence <1%, Standard-mode silence
+removal would save <1s each. Full Chinese report + SRT/TXT deliverables in
+~/workspace/your_files/philippines-ai-talking-video-editor/asr-benchmark/;
+raw JSON/WAV/logs in benchmark/. No ground-truth script, so no WER claimed.
+
+## v0.5.0 本地部署（2026-12-14）
+
+- 单元测试 89/89 通过（含新增 local-only 14 项：网络白名单、免安装目录判定、
+  模型目录、下载校验、磁盘空间）；`npm run build` 通过；Electron 主进程语法检查通过。
+- sidecar 实测：`--check` 正常；`--model-dir` 指向不存在目录时明确报
+  model-not-downloaded，不静默下载。Hugging Face API 核对：模型文件清单与
+  `lfs.sha256` 字段已对齐（tiny model.bin 75,538,270 字节）。
+- MediaPipe vision bundle + WASM + 两个 .tflite 已内置 `public/mediapipe`（约 19 MB），
+  构建产物 dist/mediapipe 完整，离线加载。
+- Linux 交叉构建实测：macOS ZIP arm64（125 MB）+ x64（129 MB）✅、
+  Windows 免安装 portable exe（93 MB，signAndEditExecutable=false）✅；
+  Windows NSIS 安装版 ❌（wine is required，本机无 wine）；
+  macOS DMG ❌（dmg-builder 需 macOS 工具链）。
+  交叉构建产物未签名、不含对应平台 ffmpeg/sidecar 二进制（需系统 Python），
+  正式四产物请用 build-windows.bat / build-macos.sh / GitHub Actions 构建。
