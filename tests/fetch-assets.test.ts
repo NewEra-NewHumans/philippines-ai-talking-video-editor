@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 // @ts-ignore -- plain .mjs build script, no type declarations
-import { ASSETS, TASKS_VISION_VERSION, buildIcns, sha256 } from '../scripts/fetch-assets.mjs';
+import { ASSETS, TASKS_VISION_VERSION, buildIcns, download, sha256 } from '../scripts/fetch-assets.mjs';
 
 describe('fetch-assets manifest', () => {
   it('pins tasks-vision version and sha256 for every binary asset', () => {
@@ -21,6 +21,26 @@ describe('fetch-assets manifest', () => {
   it('sha256 helper matches known vector', () => {
     expect(sha256(Buffer.from('abc'))).toBe(
       'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  });
+
+  it('download accepts brotli/gzip responses whose content-length is the compressed size', async () => {
+    // Regression: jsDelivr serves vision_bundle.mjs with content-encoding: br
+    // and content-length = compressed bytes, while the pin is decoded size.
+    const body = Buffer.alloc(136870, 1);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: true, status: 200,
+      url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
+      headers: new Headers({ 'content-length': '33801', 'content-encoding': 'br' }),
+      arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length),
+    }) as any;
+    try {
+      const buf = await download(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs', 136870);
+      expect(buf.length).toBe(136870);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it('buildIcns produces a valid icns container with TOC', () => {

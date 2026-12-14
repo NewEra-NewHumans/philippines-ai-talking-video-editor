@@ -59,7 +59,7 @@ function fileMatches(path, asset) {
 }
 
 const ALLOWED_ASSET_HOSTS = new Set(['cdn.jsdelivr.net', 'storage.googleapis.com']);
-async function download(url, expectedSize = 0) {
+export async function download(url, expectedSize = 0) {
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -68,8 +68,14 @@ async function download(url, expectedSize = 0) {
       const finalHost = new URL(res.url).hostname;
       if (!ALLOWED_ASSET_HOSTS.has(finalHost))
         throw new Error(`Refusing asset download redirected to non-allowlisted host: ${finalHost}`);
+      // content-length is the *compressed* size when the CDN serves
+      // gzip/brotli (jsDelivr does), while expectedSize pins the decoded
+      // bytes — only compare the header for uncompressed responses.
+      // Integrity is still enforced below on the decoded buffer
+      // (exact size + SHA-256 in fetchMediaPipe).
+      const encoding = (res.headers.get('content-encoding') || 'identity').toLowerCase();
       const len = Number(res.headers.get('content-length') || 0);
-      if (expectedSize && len && len !== expectedSize)
+      if (expectedSize && len && encoding === 'identity' && len !== expectedSize)
         throw new Error(`Asset size mismatch for ${url}: content-length ${len}, expected ${expectedSize}`);
       const buf = Buffer.from(await res.arrayBuffer());
       if (expectedSize && buf.length !== expectedSize)
