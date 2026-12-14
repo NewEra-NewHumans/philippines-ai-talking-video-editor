@@ -4,7 +4,7 @@
 Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，
 **全部本地运行，不上传云端**。
 
-![version](https://img.shields.io/badge/version-0.5.1-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
+![version](https://img.shields.io/badge/version-0.5.2-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
 
 ## 🔒 本地优先，隐私第一
 
@@ -76,6 +76,7 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 - 四种包功能、模型、离线能力完全一致。
 
 完整说明见 [下载安装说明.md](下载安装说明.md) 与 [本地部署说明.md](本地部署说明.md)。
+
 
 ## 🚀 快速开始
 

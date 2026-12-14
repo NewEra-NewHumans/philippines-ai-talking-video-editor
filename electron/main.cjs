@@ -63,7 +63,14 @@ const SETTINGS_FILE = path.join(DATA_DIR, 'local-settings.json');
 let localSettings = { localOnly: true, cloudOptIn: false, cloudEndpoint: '' };
 try { localSettings = { ...localSettings, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) }; } catch { /* first run */ }
 let modelDownloadActive = false;
-const MODEL_DOWNLOAD_HOSTS = ['huggingface.co', 'cdn-lfs.huggingface.co', 'cdn-lfs-us-1.huggingface.co', 'cas-bridge.xethub.hf.co'];
+const MODEL_DOWNLOAD_HOSTS = ['huggingface.co', 'cdn-lfs.huggingface.co', 'cdn-lfs-us-1.huggingface.co', 'cas-bridge.xethub.hf.co', 'us.aws.cdn.hf.co', 'eu.aws.cdn.hf.co'];
+// HF redirects model.bin to regional Xet CDN hosts (us.aws.cdn.hf.co etc.).
+// Allow HF's own domains only, strict suffix match; https enforced by callers.
+function isModelDownloadHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'huggingface.co' || h.endsWith('.huggingface.co')
+    || h === 'hf.co' || h.endsWith('.hf.co');
+}
 
 // Mirrors isNetworkAllowed() in src/lib/localOnly.ts.
 function isValidCloudEndpoint(endpoint) {
@@ -81,7 +88,7 @@ function networkAllowed(url) {
   const cloudOriginOk = localSettings.cloudOptIn && isValidCloudEndpoint(localSettings.cloudEndpoint)
     && u.origin === new URL(localSettings.cloudEndpoint).origin;
   if (u.protocol !== 'https:') return !!cloudOriginOk; // http only for localhost cloud dev endpoint
-  if (modelDownloadActive && MODEL_DOWNLOAD_HOSTS.includes(u.hostname)) return true;
+  if (modelDownloadActive && isModelDownloadHost(u.hostname)) return true;
   return !!cloudOriginOk;
 }
 function installNetworkGuard() {
@@ -222,7 +229,7 @@ handle('model-delete', async (_e, id) => {
 
 function assertModelHost(url) {
   const u = new URL(url);
-  if (u.protocol !== 'https:' || !MODEL_DOWNLOAD_HOSTS.includes(u.hostname))
+  if (u.protocol !== 'https:' || !isModelDownloadHost(u.hostname))
     throw new Error(`Refusing non-allowlisted download URL host: ${u.hostname}`);
   return u;
 }
@@ -251,7 +258,13 @@ function downloadFile(url, dest, onBytes, control, maxBytes = 0, redirects = 0) 
     try { assertModelHost(url); } catch (e) { return reject(e); }
     if (redirects > 5) return reject(new Error('Too many redirects downloading model file'));
     const part = dest + '.part';
-    const existing = fs.existsSync(part) ? fs.statSync(part).size : 0;
+    let existing = fs.existsSync(part) ? fs.statSync(part).size : 0;
+    // Corrupt/oversized partial (bigger than the file can ever be): discard
+    // and restart clean instead of resuming forever into a size mismatch.
+    if (existing > 0 && maxBytes > 0 && existing >= maxBytes) {
+      try { fs.unlinkSync(part); } catch { /* ignore */ }
+      existing = 0;
+    }
     const headers = { 'User-Agent': 'ph-ai-talking-editor' };
     if (existing > 0) headers.Range = `bytes=${existing}-`;
     const req = https.get(url, { headers }, (res) => {
@@ -260,9 +273,15 @@ function downloadFile(url, dest, onBytes, control, maxBytes = 0, redirects = 0) 
         // Redirect target may not honor Range the same way; retry same logic there.
         return downloadFile(new URL(res.headers.location, url).href, dest, onBytes, control, maxBytes, redirects + 1).then(resolve, reject);
       }
+      if (res.statusCode === 416 && existing > 0) {
+        // Range not satisfiable: partial is stale/complete-but-unverified.
+        res.resume();
+        try { fs.unlinkSync(part); } catch { /* ignore */ }
+        return downloadFile(url, dest, onBytes, control, maxBytes, redirects).then(resolve, reject);
+      }
       if (res.statusCode !== 200 && res.statusCode !== 206) {
         res.resume();
-        return reject(new Error(`HTTP ${res.statusCode} downloading ${path.basename(dest)}`));
+        return reject(new Error(`HTTP ${res.statusCode} downloading ${path.basename(dest)} from ${new URL(url).hostname}`));
       }
       const append = res.statusCode === 206 && existing > 0;
       const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
@@ -337,7 +356,10 @@ handle('model-download', async (event, id) => {
       }, control, sib.size ? sib.size + 1024 : entry.approxBytes * 2);
       if (r.cancelled || control.cancelled) break;
       const size = fs.statSync(dest).size;
-      if (sib.size && size !== sib.size) throw new Error(`size mismatch for ${sib.rfilename}: got ${size}, expected ${sib.size}`);
+      if (sib.size && size !== sib.size) {
+        try { fs.unlinkSync(dest); } catch { /* ignore */ }
+        throw new Error(`size mismatch for ${sib.rfilename}: got ${size}, expected ${sib.size} — bad file removed, click download to retry`);
+      }
       manifestFiles[sib.rfilename] = { size };
       doneBefore += size;
     }
@@ -350,8 +372,10 @@ handle('model-download', async (event, id) => {
     const binSib = siblings.find(s => s.rfilename === 'model.bin');
     const expectedSha = binSib && binSib.lfs && binSib.lfs.sha256;
     const actualSha = await sha256File(path.join(dir, 'model.bin'));
-    if (expectedSha && actualSha.toLowerCase() !== String(expectedSha).toLowerCase())
-      throw new Error('SHA256 verification failed for model.bin — delete and re-download the model.');
+    if (expectedSha && actualSha.toLowerCase() !== String(expectedSha).toLowerCase()) {
+      try { fs.unlinkSync(path.join(dir, 'model.bin')); } catch { /* ignore */ }
+      throw new Error('SHA256 verification failed for model.bin — bad file removed, click download to retry.');
+    }
     manifestFiles['model.bin'].sha256 = actualSha;
     manifestFiles['model.bin'].sha256Verified = !!expectedSha;
     fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({

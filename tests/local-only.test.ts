@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   WHISPER_MODELS, whisperModel, modelFileUrl, isNetworkAllowed,
   resolveDataDirs, modelDir, verifyDownload, hasEnoughDisk, formatBytes,
-  defaultLocalOnlySettings, isValidCloudEndpoint,
+  defaultLocalOnlySettings, isValidCloudEndpoint, isModelDownloadHost,
 } from '../src/lib/localOnly';
 
 describe('model catalog', () => {
@@ -38,6 +38,17 @@ describe('network allowlist (local-only guard)', () => {
     expect(isNetworkAllowed({ ...dl, url: 'https://huggingface.co/api/models/Systran/faster-whisper-small' })).toBe(true);
     expect(isNetworkAllowed({ ...dl, url: 'https://cdn-lfs.huggingface.co/repos/xx/model.bin' })).toBe(true);
     expect(isNetworkAllowed({ ...dl, url: 'https://evil.example.com/model.bin' })).toBe(false);
+    // HF Xet regional CDN redirect hosts (the 2026-12-14 download outage)
+    expect(isNetworkAllowed({ ...dl, url: 'https://us.aws.cdn.hf.co/xet-bridge-us/xx/model.bin' })).toBe(true);
+    expect(isNetworkAllowed({ ...dl, url: 'https://eu.aws.cdn.hf.co/xet-bridge-eu/xx/model.bin' })).toBe(true);
+    expect(isNetworkAllowed({ ...dl, url: 'https://cas-bridge.xethub.hf.co/xx' })).toBe(true);
+    // Lookalike hosts must never pass the suffix rule
+    expect(isModelDownloadHost('evilhuggingface.co')).toBe(false);
+    expect(isModelDownloadHost('huggingface.co.evil.com')).toBe(false);
+    expect(isModelDownloadHost('hf.co.evil.com')).toBe(false);
+    expect(isModelDownloadHost('not-hf.co')).toBe(false);
+    expect(isModelDownloadHost('huggingface.co')).toBe(true);
+    expect(isModelDownloadHost('us.aws.cdn.hf.co')).toBe(true);
   });
   it('allows only the configured cloud origin after explicit opt-in', () => {
     const opt = { ...base, cloudOptIn: true, cloudEndpoint: 'https://api.openai.com/v1/audio/transcriptions' };

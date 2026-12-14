@@ -62,7 +62,25 @@ export const MODEL_DOWNLOAD_HOSTS = [
   'cdn-lfs.huggingface.co',
   'cdn-lfs-us-1.huggingface.co',
   'cas-bridge.xethub.hf.co',
+  // HF Xet storage redirects model.bin to regional CDN hosts such as
+  // us.aws.cdn.hf.co / eu.aws.cdn.hf.co (observed 2026-12-14; missing this
+  // broke every model download after config.json). Suffix rule below covers
+  // current and future regional hosts under HF's own domains only.
+  'us.aws.cdn.hf.co',
+  'eu.aws.cdn.hf.co',
 ] as const;
+
+/**
+ * True only for Hugging Face's own domains: huggingface.co / hf.co and any
+ * subdomain of them. Strict suffix match (leading dot) so lookalikes like
+ * evilhuggingface.co or huggingface.co.evil.com never pass. HTTPS is
+ * enforced separately by callers.
+ */
+export function isModelDownloadHost(hostname: string): boolean {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'huggingface.co' || h.endsWith('.huggingface.co')
+    || h === 'hf.co' || h.endsWith('.hf.co');
+}
 
 export interface NetworkDecisionInput {
   url: string;
@@ -109,7 +127,7 @@ export function isNetworkAllowed(input: NetworkDecisionInput): boolean {
     return !!(input.cloudOptIn && input.cloudEndpoint && isValidCloudEndpoint(input.cloudEndpoint)
       && u.origin === new URL(input.cloudEndpoint).origin);
   }
-  if (input.modelDownloadActive && (MODEL_DOWNLOAD_HOSTS as readonly string[]).includes(u.hostname)) return true;
+  if (input.modelDownloadActive && isModelDownloadHost(u.hostname)) return true;
   if (input.cloudOptIn && input.cloudEndpoint && isValidCloudEndpoint(input.cloudEndpoint)) {
     try { return u.origin === new URL(input.cloudEndpoint).origin; } catch { return false; }
   }

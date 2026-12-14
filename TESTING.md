@@ -141,3 +141,26 @@ raw JSON/WAV/logs in benchmark/. No ground-truth script, so no WER claimed.
   四场景——手动 v0.5.1 首次创建、重跑已存在 Release（edit+upload --clobber）、
   tag 推送、注入式 version 被拒（exit 1），参数拼装均正确。
   真实发布待 Maria 网页端同步 workflow 后 Run workflow 验证。
+
+---
+
+# v0.5.2 — model download fix (2026-12-15)
+
+- Bug (reported from Windows portable v0.5.1): every Whisper model download
+  failed after ~2.2 KB ("partially downloaded, resumable"). Root cause:
+  Hugging Face now redirects `model.bin` to regional Xet CDN hosts
+  (`us.aws.cdn.hf.co`), which were not in the download allowlist; only
+  `config.json` (2249 bytes) downloaded before the redirect was refused.
+  Reproduced locally with the old allowlist: `config.json OK 2249`,
+  `model.bin FAILED: Refusing non-allowlisted download URL host: us.aws.cdn.hf.co`.
+- Fix: `isModelDownloadHost()` strict suffix rule — `huggingface.co`/`hf.co`
+  and subdomains only (lookalikes like `evilhuggingface.co`,
+  `huggingface.co.evil.com` rejected, unit-tested), https still enforced.
+  Corrupt/oversized `.part` files are discarded and re-downloaded; HTTP 416
+  on resume restarts clean; size/SHA256 mismatch deletes the bad file.
+  Model manager now shows the concrete failure reason per model row.
+- Verified: real tiny model download with fixed logic — config.json 2249,
+  model.bin 75,538,270 bytes via `us.aws.cdn.hf.co` redirect, tokenizer.json
+  2,203,239, vocabulary.txt 459,861; all sizes match HF listing and
+  model.bin SHA256 `dcb76c65…e6d1` matches the published LFS oid.
+- `npm test` 98/98 passed; `npm run build` passed; `node --check electron/main.cjs` OK.

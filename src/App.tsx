@@ -124,6 +124,7 @@ export default function App() {
   });
   const [modelsInfo, setModelsInfo] = useState<any>(null);
   const [modelProgress, setModelProgress] = useState<Record<string, { pct: number; stage: string }>>({});
+  const [modelErrors, setModelErrors] = useState<Record<string, string>>({});
   const [appInfo, setAppInfo] = useState<any>(null);
   const [isOnline, setIsOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine);
   const [reviewOnly, setReviewOnly] = useState(false);
@@ -1106,7 +1107,8 @@ export default function App() {
               {st?.installed ? <> · {t('modelInstalled')} ({formatBytes(st.sizeBytes)})</>
                 : st?.partialBytes > 0 ? <> · {t('modelPartial', { size: formatBytes(st.partialBytes) })}</>
                 : <> · {t('modelNotInstalled')}</>}
-              {downloading && <> · {prog.pct}%</>}</span>
+              {downloading && <> · {prog.pct}%</>}
+              {!downloading && modelErrors[m.id] && <span style={{ color: '#ff7b72' }}> · {t('modelDownloadFailed', { msg: modelErrors[m.id] })}</span>}</span>
             {downloading
               ? <button onClick={() => desktop.modelCancel?.(m.id)}>{t('modelPause')}</button>
               : st?.installed
@@ -1117,6 +1119,7 @@ export default function App() {
                     setModelProgress(p => ({ ...p, [m.id]: { pct: 1, stage: 'start' } }));
                     const r = await desktop.modelDownload?.(m.id);
                     setModelProgress(p => ({ ...p, [m.id]: { pct: r?.ok ? 100 : 0, stage: r?.ok ? 'done' : 'error' } }));
+                    setModelErrors(p => ({ ...p, [m.id]: r?.ok ? '' : (r?.error || 'unknown error') }));
                     setNotice(r?.ok ? t('modelDownloadDone', { model: m.id }) : t('modelDownloadFailed', { msg: r?.error || '' }));
                     if (r?.ok) setAsr(a => ({ ...a, localModel: m.id }));
                     refreshModels();
