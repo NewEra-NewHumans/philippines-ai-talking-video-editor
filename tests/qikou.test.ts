@@ -28,10 +28,10 @@ describe('noise-floor threshold mapping', () => {
     const floor = -50;
     expect(sensitivityToThresholdDb(floor, 0)).toBeCloseTo(-47, 0);
     expect(sensitivityToThresholdDb(floor, 65)).toBeGreaterThan(sensitivityToThresholdDb(floor, 0));
-    expect(sensitivityToThresholdDb(floor, 100)).toBeCloseTo(-26, 0);
+    expect(sensitivityToThresholdDb(floor, 100)).toBe(-32); // v0.5.3 cap
   });
   it('threshold is clamped to a sane absolute range', () => {
-    expect(sensitivityToThresholdDb(-20, 100)).toBe(-18);
+    expect(sensitivityToThresholdDb(-20, 100)).toBe(-32); // v0.5.3 cap
     expect(sensitivityToThresholdDb(-90, 0)).toBe(-62);
   });
   it('estimates noise floor from quiet windows', () => {

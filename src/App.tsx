@@ -3,6 +3,7 @@ import type { Aspect, Clip, Cue, Keyframe, MediaItem, ProjectMeta, SoundItem, So
 import { uid, fmt } from './lib/types';
 import { detectSilence, waveformPeaks, PRESETS, type Segment, type SilenceParams } from './lib/silence';
 import { parseSrt, cuesToSrt } from './lib/srt';
+import { generateDynamicZoom } from './lib/zoom';
 import { buildFfmpegCommand, heuristicCategory } from './lib/ffmpeg';
 import {
   LANGUAGE_MODES, LOCAL_MODELS, languageMode, defaultAsrSettings, encodeWav16k,
@@ -42,7 +43,8 @@ import {
 } from './lib/audioFx';
 import {
   defaultQikou, coerceQikou, analyzeQikou, rippleClips, rippleRemapCues, rippleRemapItems,
-  rippleMapTime, type QikouSettings, type QikouAnalysis,
+  rippleMapTime, QIKOU_PRESETS, cuesSourceToTimeline,
+  type QikouSettings, type QikouAnalysis,
 } from './lib/qikou';
 
 const TRANSITIONS = ['None','Fade','Flash','Zoom','Push','Blur','Spin','Glitch','Wipe','Slide','Cinematic'];
@@ -97,6 +99,7 @@ export default function App() {
   const [silParams, setSilParams] = useState<SilenceParams>({ ...PRESETS.standard });
   const [silResult, setSilResult] = useState<{ silence: Segment[]; kept: Segment[] } | null>(null);
   const [skipRemoved, setSkipRemoved] = useState(true);
+  const [dynZoom, setDynZoom] = useState({ enabled: true, intensity: 1 }); // AI快剪默认开启动态缩放
   const [busy, setBusy] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportPct, setExportPct] = useState(0);
@@ -255,7 +258,7 @@ export default function App() {
         setProjectName(file.name.replace(/\.[^.]+$/, ''));
         // Batch "open in editor" loads the same EDL (kept segments + cues);
         // a plain import starts from one full-length clip.
-        if (preset && preset.clips.length) patch({ clips: preset.clips, cues: preset.cues, aspect: preset.aspect, subSize: preset.subSize, subColor: preset.subColor, subBottom: preset.subBottom });
+        if (preset && preset.clips.length) patch({ clips: preset.clips, cues: cuesSourceToTimeline(preset.cues, preset.clips), cuesTimeline: true, aspect: preset.aspect, subSize: preset.subSize, subColor: preset.subColor, subBottom: preset.subBottom });
         else patch({ clips: [{ id: uid(), name: file.name, in: 0, out: dur, transition: 'None', transitionDur: 0.4 }] });
         setPlayhead(0); clipIdxRef.current = 0; setView('editor');
         decodeAudio(file).catch(() => setNotice(t('waveformFailed')));
@@ -300,14 +303,27 @@ export default function App() {
     catch { setNotice(t('analysisFailed')); }
     setBusy('');
   }
+  // Ripple-remap every timeline item after a cut so subtitles/sounds/
+  // stickers/keyframes stay aligned (preview, export and SRT alike).
+  function rippleAll(kept: Segment[], nextClips: Clip[]) {
+    const toSource = (tt: number) => timelineToSource(tt).src;
+    const cues = ed.cuesTimeline
+      ? rippleRemapCues(ed.cues.map(c => ({ ...c, start: toSource(c.start), end: toSource(c.end),
+          words: c.words?.map(w => ({ ...w, start: toSource(w.start), end: toSource(w.end) })) })), kept)
+      : rippleRemapCues(ed.cues, kept);
+    return {
+      clips: nextClips, cues, cuesTimeline: true,
+      placements: rippleRemapItems(ed.placements.map(pl => ({ ...pl, start: toSource(pl.start) })), kept),
+      stickers: rippleRemapItems(ed.stickers.map(st => ({ ...st, start: toSource(st.start), end: toSource(st.end) })), kept),
+      keyframes: ed.keyframes.map(k => ({ ...k, time: rippleMapTime(toSource(k.time), kept) })),
+    };
+  }
   function applySilenceCuts() {
     if (!silResult) return;
-    const next: Clip[] = [];
-    for (const c of ed.clips) for (const k of silResult.kept) {
-      const a = Math.max(c.in, k.start), b = Math.min(c.out, k.end);
-      if (b - a > 0.08) next.push({ ...c, id: uid(), in: a, out: b });
-    }
-    if (next.length) { patch({ clips: next }); seek(0); setNotice(t('cutsApplied')); }
+    const next = rippleClips(ed.clips, silResult.kept);
+    if (next.length) { commit({ ...ed, ...rippleAll(silResult.kept, next) }); seek(0);
+      setNotice(t('cutsAppliedSummary', { n: silResult.silence.length, sec: savedSec.toFixed(1),
+        dur: fmt(next.reduce((a, c) => a + c.out - c.in, 0)) })); }
   }
   const savedSec = silResult && source ? Math.max(0, source.duration - silResult.kept.reduce((a, k) => a + k.end - k.start, 0)) : 0;
 
@@ -358,8 +374,10 @@ export default function App() {
 
   function finishTranscript(tr: Transcript) {
     setTranscript(tr);
-    const cues = segmentsToCues(tr.segments);
-    patch({ cues, cuesTimeline: false });
+    const rawCues = segmentsToCues(tr.segments);
+    const alreadyCut = source ? ed.clips.reduce((a, c) => a + c.out - c.in, 0) < source.duration - 0.5 : false;
+    const cues = alreadyCut ? cuesSourceToTimeline(rawCues, ed.clips) : rawCues;
+    patch({ cues, cuesTimeline: alreadyCut });
     setSuggestions(buildSuggestions(tr, silResult?.silence || []));
     setDismissedSug(new Set());
     const low = cues.filter(c => c.lowConfidence).length;
@@ -423,13 +441,14 @@ export default function App() {
       Math.max(400, (end - start + 1.2) * 1000));
   }
   function applySuggestionCut(sug: Suggestion) {
-    const next: Clip[] = [];
+    const kept: Segment[] = [];
     for (const c of ed.clips) {
-      if (sug.end <= c.in || sug.start >= c.out) { next.push(c); continue; }
-      if (sug.start > c.in + 0.05) next.push({ ...c, id: uid(), out: sug.start });
-      if (sug.end < c.out - 0.05) next.push({ ...c, id: uid(), in: sug.end });
+      if (sug.end <= c.in || sug.start >= c.out) { kept.push({ start: c.in, end: c.out }); continue; }
+      if (sug.start > c.in + 0.05) kept.push({ start: c.in, end: sug.start });
+      if (sug.end < c.out - 0.05) kept.push({ start: sug.end, end: c.out });
     }
-    if (next.length) patch({ clips: next });
+    const next = rippleClips(ed.clips, kept);
+    if (next.length) commit({ ...ed, ...rippleAll(kept, next) });
     setDismissedSug(prev => new Set(prev).add(sug.id));
     setNotice(t('cutApplied', { kind: suggestionKindLabel(t, sug.kind), text: sug.text }));
   }
@@ -462,6 +481,20 @@ export default function App() {
         return { scale: a.scale + (b.scale - a.scale) * e, x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e }; } }
     return { scale: 1, x: 0, y: 0 };
   }, [ed.keyframes, playhead]);
+  function applyDynZoom(intensity = dynZoom.intensity) {
+    if (!peaks.length || !source) { setNotice(t('importForAudio')); return; }
+    const gen = generateDynamicZoom(peaks, source.duration, { intensity })
+      .map(k => ({ ...k, time: sourceToTimeline(k.time) ?? k.time }));
+    patch({ keyframes: [...ed.keyframes.filter(k => k.source !== 'dynzoom'), ...gen] });
+    setNotice(t('dynZoomDone', { n: gen.length }));
+  }
+  const dynZoomAutoRef = useRef('');
+  useEffect(() => { // AI快剪默认开启动态缩放：导入后自动生成一次
+    if (mode === 'quick' && dynZoom.enabled && peaks.length && source
+      && dynZoomAutoRef.current !== source.url) {
+      dynZoomAutoRef.current = source.url; applyDynZoom();
+    }
+  }, [mode, peaks, source]); // eslint-disable-line
   function addKeyframe(scale: number, x = 0, y = 0) {
     const rest = ed.keyframes.filter(k => Math.abs(k.time - playhead) > 0.05);
     patch({ keyframes: [...rest, { id: uid(), time: playhead, scale, x, y }] });
@@ -594,7 +627,7 @@ export default function App() {
       setQikouAnalysis(r);
       setSilResult({ silence: r.silence, kept: r.kept });
       setNotice(r.silence.length
-        ? t('qikouResult', { n: r.silence.length, sec: r.savedSec.toFixed(1), floor: r.noiseFloorDb.toFixed(0), thr: r.thresholdDb.toFixed(0) })
+        ? t('qikouSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec), orig: fmt(r.durationSec) })
         : t('qikouNoGaps'));
     } catch { setNotice(t('analysisFailed')); }
     setBusy('');
@@ -602,18 +635,10 @@ export default function App() {
   function applyQikou() {
     const r = qikouAnalysis;
     if (!r || !r.silence.length) { setNotice(t('qikouNoGaps')); return; }
-    // timeline items (sounds/stickers/keyframes) → source time → ripple time
-    const toSource = (tt: number) => timelineToSource(tt).src;
-    const placements = rippleRemapItems(
-      ed.placements.map(p => ({ ...p, start: toSource(p.start) })), r.kept);
-    const stickers = rippleRemapItems(
-      ed.stickers.map(st => ({ ...st, start: toSource(st.start), end: toSource(st.end) })), r.kept);
-    const keyframes = ed.keyframes.map(k => ({ ...k, time: rippleMapTime(toSource(k.time), r.kept) }));
-    const cues = ed.cuesTimeline ? ed.cues : rippleRemapCues(ed.cues, r.kept);
     // ONE commit = one undo step for the whole ripple cut
-    commit({ ...ed, clips: rippleClips(ed.clips, r.kept), cues, cuesTimeline: true, placements, stickers, keyframes });
+    commit({ ...ed, ...rippleAll(r.kept, rippleClips(ed.clips, r.kept)) });
     seek(0);
-    setNotice(t('qikouApplied'));
+    setNotice(t('cutsAppliedSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec) }));
   }
 
   /* ---- background removal ---- */
@@ -976,7 +1001,7 @@ export default function App() {
       });
       const outDur = keptDuration(kept);
       const outputName = applyNaming(r.namingPattern, item.name, 'webm');
-      const srtUrl = cues.length ? URL.createObjectURL(new Blob([cuesToSrt(cues)], { type: 'text/plain' })) : '';
+      const srtUrl = cues.length ? URL.createObjectURL(new Blob([cuesToSrt(rippleRemapCues(cues, kept))], { type: 'text/plain' })) : '';
       batchEvent(item.id, {
         type: 'complete', outputName, outputDuration: outDur,
         savedSec: Math.max(0, dur - outDur), subtitleCount: cues.length,
@@ -1443,7 +1468,10 @@ export default function App() {
             <h3>{t('subtitles')}</h3>
             <div className="row"><button onClick={addCue}>{t('addCue')}</button>
               <button onClick={() => download('subtitles.srt', new Blob([cuesToSrt(ed.cues)], { type: 'text/plain' }))}>{t('exportSrt')}</button>
-              <label>{t('importSrt')}<input type="file" accept=".srt" onChange={async e => { const f = e.target.files?.[0]; if (f) patch({ cues: parseSrt(await f.text()) }); }} /></label></div>
+              <label>{t('importSrt')}<input type="file" accept=".srt" onChange={async e => { const f = e.target.files?.[0]; if (!f) return;
+                const raw = parseSrt(await f.text());
+                const alreadyCut = source ? ed.clips.reduce((a, c) => a + c.out - c.in, 0) < source.duration - 0.5 : false;
+                patch({ cues: alreadyCut ? cuesSourceToTimeline(raw, ed.clips) : raw, cuesTimeline: alreadyCut }); }} /></label></div>
             <div className="row">
               <label>{t('fontSize')}<input type="range" min={16} max={52} value={ed.subSize} onChange={e => patch({ subSize: +e.target.value })} /></label>
               <label>{t('color')}<input type="color" value={ed.subColor} onChange={e => patch({ subColor: e.target.value })} /></label>
@@ -1714,21 +1742,31 @@ export default function App() {
             <h3>{t('quickEdit')}</h3>
             <p className="muted">{t('quickBody')}</p>
             <h4>{t('quickStep1')}</h4>
-            <div className="row">{Object.entries(PRESETS).map(([k, p]) =>
-              <button key={k} onClick={() => setSilParams({ thresholdDb: p.thresholdDb, minSilence: p.minSilence, prePadding: p.prePadding, postPadding: p.postPadding })}>{presetLabel(t, k)}</button>)}</div>
-            <div className="row"><button className="primary" onClick={analyzeSilence}>{t('analyzeSilences')}</button>
-              <button onClick={applySilenceCuts} disabled={!silResult}>{t('applyCuts')}</button></div>
-            {silResult && <p className="muted">{t('gapsFound', { n: silResult.silence.length, sec: savedSec.toFixed(1) })}</p>}
+            <div className="row">{(['gentle', 'standard', 'strong'] as const).map(k =>
+              <button key={k} className={ed.qikou.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
+                onClick={() => setQikou(QIKOU_PRESETS[k])}>{t(k === 'gentle' ? 'qikouPresetGentle' : k === 'standard' ? 'qikouPresetStandard' : 'qikouPresetStrong')}</button>)}</div>
+            <div className="row"><button className="primary" onClick={analyzeQikouRun}>{t('analyzeSilences')}</button>
+              <button onClick={applyQikou} disabled={!qikouAnalysis?.silence.length}>{t('qikouApply')}</button></div>
+            {qikouAnalysis && <p className="muted">{t('qikouSummary', { n: qikouAnalysis.silence.length,
+              sec: qikouAnalysis.savedSec.toFixed(1), dur: fmt(qikouAnalysis.keptSec), orig: fmt(qikouAnalysis.durationSec) })}</p>}
+            {qikouAnalysis && qikouAnalysis.silence.length <= 2 && <p className="muted">{t('qikouFewHint')}</p>}
+            {qikouAnalysis?.overcut && <p className="muted">{t('qikouOvercut')}</p>}
             <h4>{t('quickStep2')}</h4>
             <div className="row">{([[t('tplBoldYellow'), '#ffe600', 36], [t('tplCleanWhite'), '#ffffff', 28], [t('tplNeonPink'), '#ff7ac0', 34]] as [string, string, number][]).map(([n, c, sz]) =>
               <button key={n} onClick={() => { patch({ subColor: c, subSize: sz }); setLeftTab('Subtitles'); }}>{n}</button>)}</div>
             <p className="muted">{t('quickAsrNote')}</p>
             <button onClick={() => setLeftTab('ASR')}>{t('openAsrTab')}</button>
             <h4>{t('quickStep3')}</h4>
-            <button onClick={() => { if (!peaks.length) { setNotice(t('importForAudio')); return; }
-              const loud = peaks.map((p, i) => ({ p, t: source ? i / peaks.length * source.duration : 0 })).filter(x => x.p > 0.82).slice(0, 6);
-              patch({ keyframes: loud.flatMap((x, i) => [{ id: uid(), time: Math.max(0, x.t - 0.4), scale: 1, x: 0, y: 0 }, { id: uid(), time: x.t, scale: 1.15, x: 0, y: 0 }]) });
-              setNotice(t('zoomAdded', { n: loud.length })); }}>{t('recommendZoom')}</button>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={dynZoom.enabled}
+                onChange={e => { setDynZoom({ ...dynZoom, enabled: e.target.checked });
+                  if (!e.target.checked) patch({ keyframes: ed.keyframes.filter(k => k.source !== 'dynzoom') });
+                  else { dynZoomAutoRef.current = ''; } }} />
+              {t('dynZoomOn')}</label>
+            <label>{t('dynZoomIntensity')} {dynZoom.intensity.toFixed(1)}×
+              <input type="range" min={0.5} max={1.5} step={0.1} value={dynZoom.intensity}
+                onChange={e => setDynZoom({ ...dynZoom, intensity: +e.target.value })} /></label>
+            <button onClick={() => applyDynZoom()} disabled={!dynZoom.enabled}>{t('dynZoomApply')}</button>
             <h4>{t('quickStep4')}</h4>
             <button className="primary" onClick={() => setRightTab('Export')}>{t('goExport')}</button>
           </div>}
@@ -1764,6 +1802,9 @@ export default function App() {
                   </div>
                   <p className="muted qikou-hint">{row.hint}</p>
                 </div>))}
+              <div className="row">{(['gentle', 'standard', 'strong'] as const).map(k =>
+                <button key={k} className={ed.qikou.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
+                  onClick={() => setQikou(QIKOU_PRESETS[k])}>{t(k === 'gentle' ? 'qikouPresetGentle' : k === 'standard' ? 'qikouPresetStandard' : 'qikouPresetStrong')}</button>)}</div>
               <label className="row" style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
                 <input type="checkbox" checked={ed.qikou.syncSubtitleGaps} style={{ marginTop: 3 }}
                   onChange={e => setQikou({ syncSubtitleGaps: e.target.checked })} />
@@ -1796,8 +1837,10 @@ export default function App() {
                       onChange={e => setQikou({ fps: +e.target.value || 30 })} /></label>
                 </div>
               </details>
-              {qikouAnalysis && qikouAnalysis.silence.length > 0 &&
-                <p className="muted">{t('qikouResult', { n: qikouAnalysis.silence.length, sec: qikouAnalysis.savedSec.toFixed(1), floor: qikouAnalysis.noiseFloorDb.toFixed(0), thr: qikouAnalysis.thresholdDb.toFixed(0) })}</p>}
+              {qikouAnalysis && <p className="muted">{t('qikouSummary', { n: qikouAnalysis.silence.length,
+                sec: qikouAnalysis.savedSec.toFixed(1), dur: fmt(qikouAnalysis.keptSec), orig: fmt(qikouAnalysis.durationSec) })}</p>}
+              {qikouAnalysis && qikouAnalysis.silence.length <= 2 && <p className="muted">{t('qikouFewHint')}</p>}
+              {qikouAnalysis?.overcut && <p className="muted">{t('qikouOvercut')}</p>}
               <div className="qikou-footer">
                 <button onClick={() => setQikouOpen(false)}>{t('qikouClose')}</button>
                 <span style={{ flex: 1 }} />
@@ -1993,7 +2036,7 @@ export default function App() {
           <div className="playhead" style={{ left: playhead * pxPerSec }} />
         </div>
         <div className="track" style={{ height: 34, width: Math.max(600, total * pxPerSec) }}>
-          {ed.cues.map(c => { const tt = sourceToTimeline(c.start); if (tt === null) return null;
+          {ed.cues.map(c => { const tt = ed.cuesTimeline ? c.start : sourceToTimeline(c.start); if (tt === null) return null;
             return <div key={c.id} className="clip" style={{ left: tt * pxPerSec, width: Math.max(20, (c.end - c.start) * pxPerSec), height: 22, top: 5, background: c.lowConfidence ? '#5a3a12' : '#14402a', borderColor: c.lowConfidence ? '#c98a2a' : '#2a8a5a' }}
             onClick={() => seek(tt)}>💬 {c.text.slice(0, 24)}</div>; })}
           {ed.placements.map(p => <div key={p.id} className="clip" style={{ left: p.start * pxPerSec, width: 70, height: 22, top: 5, background: '#5a3a12', borderColor: '#c98a2a' }}

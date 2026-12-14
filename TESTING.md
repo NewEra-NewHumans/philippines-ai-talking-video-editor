@@ -164,3 +164,32 @@ raw JSON/WAV/logs in benchmark/. No ground-truth script, so no WER claimed.
   2,203,239, vocabulary.txt 459,861; all sizes match HF listing and
   model.bin SHA256 `dcb76c65…e6d1` matches the published LFS oid.
 - `npm test` 98/98 passed; `npm run build` passed; `node --check electron/main.cjs` OK.
+
+---
+
+# v0.5.3 — Maria trial feedback fixes (2026-12-15)
+
+Feedback (v0.5.1, no model): 气口 cut felt like nothing changed, subtitles
+misaligned, no dynamic-zoom feel.
+
+Diagnosis on her 3 benchmark videos (finished, BGM, tightly edited):
+- Quick/Standard preset (-38 dB, 0.55s): video1 1 gap/0.32s, video2 0,
+  video3 0 — material already tight, so "no change" was accurate.
+- 气口 panel threshold mapping was unsafe on loud material: noise-floor
+  estimate -37..-30 dB + sensitivity pushed threshold to -20..-18 dB,
+  classifying speech as silence (would cut 13–97%). Fixed: threshold
+  capped at -32 dB; analysis now reports 检出X段/预计省Y秒/剪后时长,
+  few-gap hint + 强力剪辑 preset (0.35s/0.08s), >40% overcut warning.
+  Re-measured with cap: standard 1/0/0 gaps (1.09/0/0s), strong
+  44/5/3 gaps (14.89/1.37/0.98s); silence sample still 2 gaps/1.84s.
+- Subtitle bugs fixed: Quick applySilenceCuts and suggestion cuts did not
+  ripple-remap cues/items; second 气口 cut skipped timeline cues; ASR/SRT
+  cues arriving after cuts stayed in source time; batch SRT not remapped;
+  timeline cue track mispositioned after cut. All paths now ripple-remap
+  (preview/export/SRT consistent), regression-tested.
+- Dynamic zoom: was manual-only, source-time keyframes, never returned
+  to base. Now AI Quick Edit defaults it ON (auto-generate on import:
+  per-6s slow push 100→108% + loud-peak emphasis 115% returning to
+  base), intensity slider + off switch; preview and WebM export share
+  the same keyframe interpolation.
+- `npm test` 107/107 (9 new regression tests); `npm run build` passed.

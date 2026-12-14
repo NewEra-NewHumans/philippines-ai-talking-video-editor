@@ -89,7 +89,10 @@ export function estimateNoiseFloorDb(samples: Float32Array, sampleRate: number):
 export function sensitivityToThresholdDb(noiseFloorDb: number, sensitivityPct: number): number {
   const s = Math.min(100, Math.max(0, sensitivityPct)) / 100;
   const db = noiseFloorDb + 3 + s * 21;
-  return Math.round(Math.min(-18, Math.max(-62, db)) * 10) / 10;
+  // Cap at -32 dB: on loud finished videos (BGM/compressed, noise floor
+  // estimate -37..-30 dB) the old -18 cap classified normal speech as
+  // silence and would cut most of the video (measured on Maria's 3 videos).
+  return Math.round(Math.min(-32, Math.max(-62, db)) * 10) / 10;
 }
 
 /** Effective silence-detection params for the current settings. Pure. */
@@ -148,7 +151,16 @@ export interface QikouAnalysis {
   noiseFloorDb: number;
   thresholdDb: number;
   savedSec: number;
+  durationSec: number;
+  keptSec: number;          // duration after cut
+  overcut: boolean;         // saved >40% — likely threshold too high (BGM/loud)
 }
+/** One-click 气口 presets. Strong = visibly tighter for raw talking-head. */
+export const QIKOU_PRESETS: Record<string, Partial<QikouSettings>> = {
+  gentle: { minPauseSec: 1.0, breathingPaddingSec: 0.2, noiseSensitivity: 50 },
+  standard: { minPauseSec: 0.8, breathingPaddingSec: 0.15, noiseSensitivity: 65 },
+  strong: { minPauseSec: 0.35, breathingPaddingSec: 0.08, noiseSensitivity: 75 },
+};
 /**
  * Full 气口 analysis: RMS silence detection with noise-floor-relative
  * threshold, optionally merged with subtitle-gap cuts. Pure (samples in).
@@ -176,9 +188,12 @@ export function analyzeQikou(samples: Float32Array, sampleRate: number,
     ? framesToSec(q.minClipFrames, q.fps) : 0.05;
   const keptFiltered = kept.filter(k => k.end - k.start >= Math.max(0.05, minClipSec));
   const keptDur = keptFiltered.reduce((a, k) => a + k.end - k.start, 0);
+  const savedSec = Math.max(0, duration - keptDur);
   return {
     silence, kept: keptFiltered, noiseFloorDb,
-    thresholdDb: params.thresholdDb, savedSec: Math.max(0, duration - keptDur),
+    thresholdDb: params.thresholdDb, savedSec,
+    durationSec: duration, keptSec: keptDur,
+    overcut: duration > 0 && savedSec / duration > 0.4,
   };
 }
 
@@ -226,4 +241,25 @@ export function rippleClips(clips: Clip[], kept: Segment[]): Clip[] {
     if (b - a > 0.05) next.push({ ...c, id: uid(), in: a, out: b });
   }
   return next;
+}
+
+/** Source time → timeline time given current clips; null if cut out. Pure. */
+export function sourceToTimelineTime(t: number, clips: Clip[]): number | null {
+  let acc = 0;
+  for (const c of clips) {
+    if (t >= c.in && t <= c.out) return acc + (t - c.in);
+    acc += c.out - c.in;
+  }
+  return null;
+}
+/**
+ * Convert source-time cues (fresh ASR / imported SRT) to timeline times
+ * for the CURRENT clip list, dropping cues in cut-out ranges. Use whenever
+ * cues arrive after cuts already exist, so preview/export/SRT all align.
+ */
+export function cuesSourceToTimeline(cues: Cue[], clips: Clip[]): Cue[] {
+  const kept = clips.map(c => ({ start: c.in, end: c.out }));
+  // rippleMapTime over clip ranges in order = timeline mapping (clips are
+  // normally source-ordered; reordered clips keep cue order by source).
+  return rippleRemapCues(cues, kept);
 }
