@@ -32,6 +32,24 @@ function portableRoot() {
   return null;
 }
 const PORTABLE_ROOT = portableRoot();
+/* IPC sender validation: only our own window (file:// bundle or Vite dev
+   server) may invoke privileged handlers. */
+function senderOk(event) {
+  try {
+    const url = event.senderFrame && event.senderFrame.url;
+    if (!url) return false;
+    if (url.startsWith('file://')) return true;
+    const dev = process.env.VITE_DEV_SERVER_URL;
+    return !!(dev && url.startsWith(dev));
+  } catch { return false; }
+}
+function handle(channel, fn) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!senderOk(event)) throw new Error(`IPC ${channel} rejected: untrusted sender`);
+    return fn(event, ...args);
+  });
+}
+
 const DATA_DIR = PORTABLE_ROOT ? path.join(PORTABLE_ROOT, 'data') : app.getPath('userData');
 const MODELS_DIR = PORTABLE_ROOT ? path.join(PORTABLE_ROOT, 'models') : path.join(app.getPath('userData'), 'models');
 if (PORTABLE_ROOT) {
@@ -48,17 +66,23 @@ let modelDownloadActive = false;
 const MODEL_DOWNLOAD_HOSTS = ['huggingface.co', 'cdn-lfs.huggingface.co', 'cdn-lfs-us-1.huggingface.co', 'cas-bridge.xethub.hf.co'];
 
 // Mirrors isNetworkAllowed() in src/lib/localOnly.ts.
+function isValidCloudEndpoint(endpoint) {
+  let u; try { u = new URL(String(endpoint || '').trim()); } catch { return false; }
+  if (u.username || u.password) return false;
+  if (u.protocol === 'https:') return true;
+  return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
+}
 function networkAllowed(url) {
   let u; try { u = new URL(url); } catch { return false; }
-  if (['file:', 'blob:', 'data:', 'devtools:', 'chrome-extension:'].includes(u.protocol)) return true;
-  if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') return true;
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-  if (!localSettings.localOnly) return true;
+  if (['file:', 'blob:', 'data:'].includes(u.protocol)) return true;
+  // Localhost only for the Vite dev server; packaged builds must not reach local services.
+  if (process.env.VITE_DEV_SERVER_URL && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true;
+  if (!localSettings.localOnly) return u.protocol === 'https:' || u.protocol === 'http:';
+  const cloudOriginOk = localSettings.cloudOptIn && isValidCloudEndpoint(localSettings.cloudEndpoint)
+    && u.origin === new URL(localSettings.cloudEndpoint).origin;
+  if (u.protocol !== 'https:') return !!cloudOriginOk; // http only for localhost cloud dev endpoint
   if (modelDownloadActive && MODEL_DOWNLOAD_HOSTS.includes(u.hostname)) return true;
-  if (localSettings.cloudOptIn && localSettings.cloudEndpoint) {
-    try { return u.origin === new URL(localSettings.cloudEndpoint).origin; } catch { return false; }
-  }
-  return false;
+  return !!cloudOriginOk;
 }
 function installNetworkGuard() {
   session.defaultSession.webRequest.onBeforeRequest((details, cb) => {
@@ -68,23 +92,45 @@ function installNetworkGuard() {
 
 function createWindow() {
   const win = new BrowserWindow({ width: 1600, height: 980, title: '菲律宾AI真人口播剪辑 · Philippines AI Talking Video Editor', backgroundColor: '#0f1117',
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false } });
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true,
+      nodeIntegration: false, sandbox: true, webSecurity: true, allowRunningInsecureContent: false } });
+  // Local app: never open new windows / navigate away to remote content.
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e, url) => {
+    const dev = process.env.VITE_DEV_SERVER_URL;
+    if (!(url.startsWith('file://') || (dev && url.startsWith(dev)))) e.preventDefault();
+  });
   if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL);
   else win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
 }
 app.setName('菲律宾AI真人口播剪辑');
-app.whenReady().then(() => { installNetworkGuard(); createWindow(); });
+app.whenReady().then(() => {
+  installNetworkGuard();
+  // No camera/mic/geolocation/notifications etc. are needed by this app.
+  session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  createWindow();
+});
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
-ipcMain.handle('app-info', async () => ({
+handle('app-info', async () => ({
   platform: process.platform, arch: process.arch, version: app.getVersion(),
   portable: !!PORTABLE_ROOT, portableRoot: PORTABLE_ROOT,
   dataDir: DATA_DIR, modelsDir: MODELS_DIR,
   ffmpeg: ffmpegPath(), sidecarBinary: sidecarBinaryPath(),
 }));
-ipcMain.handle('local-settings-get', async () => ({ ...localSettings }));
-ipcMain.handle('local-settings-set', async (_e, next) => {
-  localSettings = { ...localSettings, ...(next || {}) };
+handle('local-settings-get', async () => ({ ...localSettings }));
+handle('local-settings-set', async (_e, next) => {
+  // Whitelist + type-check: renderer must not inject arbitrary settings.
+  const clean = {};
+  if (next && typeof next === 'object') {
+    if (typeof next.localOnly === 'boolean') clean.localOnly = next.localOnly;
+    if (typeof next.cloudOptIn === 'boolean') clean.cloudOptIn = next.cloudOptIn;
+    if (typeof next.cloudEndpoint === 'string'
+        && (next.cloudEndpoint === '' || isValidCloudEndpoint(next.cloudEndpoint)))
+      clean.cloudEndpoint = next.cloudEndpoint.trim().slice(0, 2048);
+  }
+  localSettings = { ...localSettings, ...clean };
   try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(localSettings, null, 2)); } catch { /* ignore */ }
   return { ...localSettings };
 });
@@ -100,14 +146,30 @@ function ffmpegPath() {
   for (const c of candidates) if (fs.existsSync(c)) return c;
   return null; // fall back to PATH
 }
-ipcMain.handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
-  const bin = (args[0] === 'ffmpeg' && ffmpegPath()) || args[0];
-  const proc = spawn(bin, args.slice(1)); let err = '';
-  proc.stderr.on('data', d => { err += d.toString(); });
+const FFMPEG_BLOCKED = new Set(['-filter_complex_script', '-filter_script', '-vf_script', '-af_script',
+  '-lavfi', '-protocol_whitelist', '-concatdec_select']);
+handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
+  // Renderer may only run ffmpeg (bundled or PATH), never an arbitrary binary.
+  if (!Array.isArray(args) || args[0] !== 'ffmpeg' || args.length > 200
+      || !args.every(a => typeof a === 'string' && a.length <= 8192 && !a.includes('\0')))
+    return resolve({ ok: false, error: 'Invalid ffmpeg command rejected.' });
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    if (FFMPEG_BLOCKED.has(rest[i])
+        || (rest[i] === 'concat' && rest[i - 1] === '-f')       // concat demuxer reads file lists
+        || (rest[i] === '0' && rest[i - 1] === '-safe'))        // unsafe concat paths
+      return resolve({ ok: false, error: `ffmpeg option not allowed: ${rest[i]}` });
+    // Inputs/outputs must be local paths, not network protocols (SSRF / exfil).
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rest[i]) && !rest[i].startsWith('file://'))
+      return resolve({ ok: false, error: 'Network URLs are not allowed in ffmpeg export (local-only).' });
+  }
+  const bin = ffmpegPath() || 'ffmpeg';
+  const proc = spawn(bin, rest); let err = '';
+  proc.stderr.on('data', d => { err = (err + d.toString()).slice(-8000); });
   proc.on('error', e => resolve({ ok: false, error: `ffmpeg not available (${bin}): ${e}. Bundled ffmpeg is included in packaged builds; in dev run npm install.` }));
   proc.on('close', code => resolve({ ok: code === 0, error: code === 0 ? '' : err.slice(-2000) }));
 }));
-ipcMain.handle('pick-save-path', async () => {
+handle('pick-save-path', async () => {
   const r = await dialog.showSaveDialog({ filters: [{ name: 'MP4 Video', extensions: ['mp4'] }] });
   return r.canceled ? null : r.filePath;
 });
@@ -146,25 +208,35 @@ async function freeDiskBytes() {
   try { const s = await fs.promises.statfs(MODELS_DIR); return s.bavail * s.bsize; }
   catch { return null; }
 }
-ipcMain.handle('models-list', async () => ({
+handle('models-list', async () => ({
   modelsDir: MODELS_DIR, portable: !!PORTABLE_ROOT,
   freeBytes: await freeDiskBytes(),
   models: MODEL_CATALOG.map(modelStatus),
 }));
-ipcMain.handle('model-delete', async (_e, id) => {
+handle('model-delete', async (_e, id) => {
   const entry = MODEL_CATALOG.find(m => m.id === id);
   if (!entry) return { ok: false, error: 'unknown model' };
   fs.rmSync(modelDirOf(id), { recursive: true, force: true });
   return { ok: true };
 });
 
-function httpsGetJson(url) {
+function assertModelHost(url) {
+  const u = new URL(url);
+  if (u.protocol !== 'https:' || !MODEL_DOWNLOAD_HOSTS.includes(u.hostname))
+    throw new Error(`Refusing non-allowlisted download URL host: ${u.hostname}`);
+  return u;
+}
+function httpsGetJson(url, redirects = 0) {
   return new Promise((resolve, reject) => {
+    try { assertModelHost(url); } catch (e) { return reject(e); }
+    if (redirects > 5) return reject(new Error('Too many redirects fetching model metadata'));
     https.get(url, { headers: { 'User-Agent': 'ph-ai-talking-editor' } }, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location)
-        return httpsGetJson(res.headers.location).then(resolve, reject);
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return httpsGetJson(new URL(res.headers.location, url).href, redirects + 1).then(resolve, reject);
+      }
       let buf = '';
-      res.on('data', d => { buf += d; });
+      res.on('data', d => { buf += d; if (buf.length > 5_000_000) { res.destroy(); reject(new Error('Model metadata response too large')); } });
       res.on('end', () => {
         if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
         try { resolve(JSON.parse(buf)); } catch (e) { reject(e); }
@@ -174,8 +246,10 @@ function httpsGetJson(url) {
 }
 
 /** Download one file with resume (.part + Range), progress callback, cancel flag. */
-function downloadFile(url, dest, onBytes, control) {
+function downloadFile(url, dest, onBytes, control, maxBytes = 0, redirects = 0) {
   return new Promise((resolve, reject) => {
+    try { assertModelHost(url); } catch (e) { return reject(e); }
+    if (redirects > 5) return reject(new Error('Too many redirects downloading model file'));
     const part = dest + '.part';
     const existing = fs.existsSync(part) ? fs.statSync(part).size : 0;
     const headers = { 'User-Agent': 'ph-ai-talking-editor' };
@@ -184,7 +258,7 @@ function downloadFile(url, dest, onBytes, control) {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         // Redirect target may not honor Range the same way; retry same logic there.
-        return downloadFile(res.headers.location, dest, onBytes, control).then(resolve, reject);
+        return downloadFile(new URL(res.headers.location, url).href, dest, onBytes, control, maxBytes, redirects + 1).then(resolve, reject);
       }
       if (res.statusCode !== 200 && res.statusCode !== 206) {
         res.resume();
@@ -194,7 +268,11 @@ function downloadFile(url, dest, onBytes, control) {
       const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
       let received = append ? existing : 0;
       control.req = req;
-      res.on('data', (chunk) => { received += chunk.length; onBytes(received); });
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        if (maxBytes > 0 && received > maxBytes) { req.destroy(); out.destroy(); reject(new Error('Download exceeded expected size — aborted.')); return; }
+        onBytes(received);
+      });
       res.pipe(out);
       out.on('finish', () => out.close(() => {
         if (control.cancelled) return resolve({ cancelled: true, received });
@@ -218,13 +296,13 @@ function sha256File(file) {
 }
 
 const downloadControls = new Map(); // modelId -> {cancelled, req}
-ipcMain.handle('model-cancel', async (_e, id) => {
+handle('model-cancel', async (_e, id) => {
   const c = downloadControls.get(id);
   if (c) { c.cancelled = true; try { c.req && c.req.destroy(); } catch { /* noop */ } }
   return { ok: true };
 });
 
-ipcMain.handle('model-download', async (event, id) => {
+handle('model-download', async (event, id) => {
   const entry = MODEL_CATALOG.find(m => m.id === id);
   if (!entry) return { ok: false, error: 'unknown model' };
   const free = await freeDiskBytes();
@@ -256,7 +334,7 @@ ipcMain.handle('model-download', async (event, id) => {
       const url = `https://huggingface.co/${entry.repo}/resolve/main/${sib.rfilename}`;
       const r = await downloadFile(url, dest, (received) => {
         send(Math.min(99, Math.round(100 * (doneBefore + received) / totalBytes)), `downloading ${sib.rfilename}`);
-      }, control);
+      }, control, sib.size ? sib.size + 1024 : entry.approxBytes * 2);
       if (r.cancelled || control.cancelled) break;
       const size = fs.statSync(dest).size;
       if (sib.size && size !== sib.size) throw new Error(`size mismatch for ${sib.rfilename}: got ${size}, expected ${sib.size}`);
@@ -348,7 +426,7 @@ async function resolveSidecar() {
   return null;
 }
 
-ipcMain.handle('asr-check', async () => {
+handle('asr-check', async () => {
   const sc = await resolveSidecar();
   if (!sc) return { ok: false, error: `Python was not found and no bundled sidecar binary is present. ${SETUP_HINT}` };
   const { check } = await runSidecarCheck(sc.cmd, sc.prefix);
@@ -357,14 +435,22 @@ ipcMain.handle('asr-check', async () => {
 });
 
 const asrJobs = new Map();
-ipcMain.handle('asr-cancel', async (_e, jobId) => {
+handle('asr-cancel', async (_e, jobId) => {
   const proc = asrJobs.get(jobId);
   if (proc) { proc.kill(); asrJobs.delete(jobId); }
 });
 
-ipcMain.handle('asr-transcribe', async (event, payload) => {
+handle('asr-transcribe', async (event, payload) => {
   const { jobId, filePath, wavBase64, model, language, prompt, device, vadFilter } = payload || {};
   const modelId = model || 'small';
+  if (!MODEL_CATALOG.some(m => m.id === modelId)) return { ok: false, error: 'Unknown local model.' };
+  if (device && !['auto', 'cpu', 'cuda'].includes(device)) return { ok: false, error: 'Invalid ASR device.' };
+  if (language && !/^[a-z]{2,3}$/.test(language)) return { ok: false, error: 'Invalid ASR language code.' };
+  if (prompt && (typeof prompt !== 'string' || prompt.length > 2000)) return { ok: false, error: 'Invalid ASR prompt.' };
+  if (wavBase64 && (typeof wavBase64 !== 'string' || wavBase64.length > 280_000_000))
+    return { ok: false, error: 'Audio payload too large for local ASR.' };
+  if (filePath && (typeof filePath !== 'string' || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()))
+    return { ok: false, error: 'Audio file not found.' };
   const dir = modelDirOf(modelId);
   if (!fs.existsSync(path.join(dir, 'model.bin'))) {
     return { ok: false, error: `Local model '${modelId}' is not downloaded yet. Open Settings -> Model manager and download it once to ${MODELS_DIR}; after that transcription is fully offline. The app never downloads models silently.` };
@@ -374,7 +460,8 @@ ipcMain.handle('asr-transcribe', async (event, payload) => {
 
   let inputPath = filePath, tempPath = null;
   if (!inputPath && wavBase64) {
-    tempPath = path.join(os.tmpdir(), `ph-asr-${jobId || Date.now()}.wav`);
+    const safeJob = String(jobId || Date.now()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || String(Date.now());
+    tempPath = path.join(os.tmpdir(), `ph-asr-${safeJob}.wav`);
     fs.writeFileSync(tempPath, Buffer.from(wavBase64, 'base64'));
     inputPath = tempPath;
   }
@@ -402,7 +489,7 @@ ipcMain.handle('asr-transcribe', async (event, payload) => {
         else if (msg.type === 'error') sidecarError = msg.message;
       }
     });
-    proc.stderr.on('data', d => { stderr += d.toString(); });
+    proc.stderr.on('data', d => { stderr = (stderr + d.toString()).slice(-8000); });
     proc.on('error', e => resolve({ spawnError: String(e), stderr }));
     proc.on('close', code => resolve({ code, stderr }));
   });

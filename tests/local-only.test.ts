@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   WHISPER_MODELS, whisperModel, modelFileUrl, isNetworkAllowed,
   resolveDataDirs, modelDir, verifyDownload, hasEnoughDisk, formatBytes,
-  defaultLocalOnlySettings,
+  defaultLocalOnlySettings, isValidCloudEndpoint,
 } from '../src/lib/localOnly';
 
 describe('model catalog', () => {
@@ -22,7 +22,10 @@ describe('network allowlist (local-only guard)', () => {
   it('allows local schemes and dev server', () => {
     expect(isNetworkAllowed({ ...base, url: 'file:///app/dist/index.html' })).toBe(true);
     expect(isNetworkAllowed({ ...base, url: 'blob:file:///abc' })).toBe(true);
-    expect(isNetworkAllowed({ ...base, url: 'http://localhost:5173/src/main.tsx' })).toBe(true);
+    expect(isNetworkAllowed({ ...base, devServer: true, url: 'http://localhost:5173/src/main.tsx' })).toBe(true);
+    // Packaged build: localhost services are NOT reachable (SSRF guard)
+    expect(isNetworkAllowed({ ...base, url: 'http://localhost:11434/api/tags' })).toBe(false);
+    expect(isNetworkAllowed({ ...base, url: 'http://127.0.0.1:8080/admin' })).toBe(false);
   });
   it('blocks external hosts by default (no CDN, no telemetry, no cloud)', () => {
     expect(isNetworkAllowed({ ...base, url: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.mjs' })).toBe(false);
@@ -40,6 +43,15 @@ describe('network allowlist (local-only guard)', () => {
     const opt = { ...base, cloudOptIn: true, cloudEndpoint: 'https://api.openai.com/v1/audio/transcriptions' };
     expect(isNetworkAllowed({ ...opt, url: 'https://api.openai.com/v1/audio/transcriptions' })).toBe(true);
     expect(isNetworkAllowed({ ...opt, url: 'https://other.example.com/v1/audio/transcriptions' })).toBe(false);
+  });
+  it('rejects plaintext http cloud endpoints (key must not travel in clear)', () => {
+    const opt = { ...base, cloudOptIn: true, cloudEndpoint: 'http://api.example.com/v1/audio/transcriptions' };
+    expect(isNetworkAllowed({ ...opt, url: 'http://api.example.com/v1/audio/transcriptions' })).toBe(false);
+    expect(isValidCloudEndpoint('https://api.openai.com/v1/audio/transcriptions')).toBe(true);
+    expect(isValidCloudEndpoint('http://api.example.com/x')).toBe(false);
+    expect(isValidCloudEndpoint('http://localhost:8080/x')).toBe(true);
+    expect(isValidCloudEndpoint('https://user:pass@api.example.com/x')).toBe(false);
+    expect(isValidCloudEndpoint('not a url')).toBe(false);
   });
   it('guard off when user leaves local-only mode; defaults are local + cloud OFF', () => {
     expect(isNetworkAllowed({ ...base, localOnly: false, url: 'https://example.com/' })).toBe(true);

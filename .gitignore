@@ -48,3 +48,13 @@ build/icon.png
 build/icon.ico
 build/icon.icns
 PUSH-MANIFEST.txt
+
+# secrets / credentials (never commit)
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+service-account*.json

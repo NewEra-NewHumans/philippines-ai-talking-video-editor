@@ -59,7 +59,7 @@ def main():
     ap = argparse.ArgumentParser(description="faster-whisper ASR sidecar")
     ap.add_argument("--check", action="store_true", help="report python/faster-whisper/CUDA status as JSON")
     ap.add_argument("--input", help="audio/video file to transcribe")
-    ap.add_argument("--model", default="small",
+    ap.add_argument("--model", default="small", choices=["tiny", "base", "small", "medium", "large-v3"],
                     help="model id label (tiny|base|small|medium|large-v3)")
     ap.add_argument("--model-dir", default="",
                     help="local model folder downloaded by the model manager; "
@@ -75,6 +75,13 @@ def main():
         return
     if not args.input:
         fail("no-input", "No --input file given.")
+    import os as _os, re as _re
+    if args.language and not _re.fullmatch(r"[a-z]{2,3}", args.language):
+        fail("bad-language", "Invalid --language code.")
+    if len(args.prompt or "") > 2000:
+        fail("bad-prompt", "Prompt too long.")
+    if not _os.path.isfile(args.input):
+        fail("no-input", f"Input file not found: {args.input}")
 
     try:
         from faster_whisper import WhisperModel

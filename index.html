@@ -4,6 +4,6 @@
 <!-- Local-only CSP: no external scripts/styles/fonts. connect-src allows
      https only so the EXPLICIT cloud-ASR opt-in can work in browser mode;
      the Electron network guard still blocks everything external by default. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' blob: data: https:; worker-src 'self' blob:; font-src 'self' data:"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' blob: data: https:; worker-src 'self' blob:; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-src 'none'"/>
 <title>菲律宾AI真人口播剪辑 · Philippines AI Talking Video Editor</title></head>
 <body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>

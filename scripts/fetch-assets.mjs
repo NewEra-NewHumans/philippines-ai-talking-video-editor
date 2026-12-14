@@ -58,13 +58,23 @@ function fileMatches(path, asset) {
   return buf.length === asset.size && sha256(buf) === asset.sha256;
 }
 
-async function download(url) {
+const ALLOWED_ASSET_HOSTS = new Set(['cdn.jsdelivr.net', 'storage.googleapis.com']);
+async function download(url, expectedSize = 0) {
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(url, { redirect: 'follow' });
       if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-      return Buffer.from(await res.arrayBuffer());
+      const finalHost = new URL(res.url).hostname;
+      if (!ALLOWED_ASSET_HOSTS.has(finalHost))
+        throw new Error(`Refusing asset download redirected to non-allowlisted host: ${finalHost}`);
+      const len = Number(res.headers.get('content-length') || 0);
+      if (expectedSize && len && len !== expectedSize)
+        throw new Error(`Asset size mismatch for ${url}: content-length ${len}, expected ${expectedSize}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (expectedSize && buf.length !== expectedSize)
+        throw new Error(`Asset size mismatch for ${url}: got ${buf.length}, expected ${expectedSize}`);
+      return buf;
     } catch (err) {
       lastErr = err;
       if (attempt < 3) await new Promise(r => setTimeout(r, 1000 * attempt));
@@ -81,7 +91,7 @@ export async function fetchMediaPipe(root, force = false, log = console.log) {
       continue;
     }
     log(`[assets] downloading ${asset.url}`);
-    const buf = await download(asset.url);
+    const buf = await download(asset.url, asset.size);
     if (buf.length !== asset.size || sha256(buf) !== asset.sha256) {
       throw new Error(
         `SHA-256/size mismatch for ${asset.dest}: got ${buf.length} bytes sha256=${sha256(buf)}, ` +

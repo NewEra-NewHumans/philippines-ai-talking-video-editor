@@ -109,3 +109,17 @@ raw JSON/WAV/logs in benchmark/. No ground-truth script, so no WER claimed.
   macOS DMG ❌（dmg-builder 需 macOS 工具链）。
   交叉构建产物未签名、不含对应平台 ffmpeg/sidecar 二进制（需系统 Python），
   正式四产物请用 build-windows.bat / build-macos.sh / GitHub Actions 构建。
+
+## v0.5.1 安全修复 + 依赖大版本升级（2026-12-14）
+
+- 安全审核 14 项修复（见安全审核报告）：ffmpeg-export 只允许 ffmpeg 本体、
+  网络守卫/云端 endpoint HTTPS/模型下载重定向校验、项目导入校验、
+  Electron 硬化与 IPC sender 校验等；新增 security.test.ts。
+- 依赖升级：Electron 33.4.11 → 44.12.2（次新稳定大版本，仍在支持期；
+  registry 最新稳定为 45.7.0）、electron-builder 25.1.8 → 26.18.0、
+  Vite 5.4.21 → 6.4.6（修复 dev server 漏洞）、vitest 2.1.9 → 3.2.7、
+  @vitejs/plugin-react 4.3.x → 4.7.0；esbuild 随 Vite 升至 0.25.12。
+- 验证：`npm test` 97/97 通过；`npm run build` 通过（vite 6.4.6）；
+  `npm run preview` 冒烟 HTTP 200；Electron 44.12.2 二进制本机可运行
+  （--version 正常），main.cjs/preload.cjs 语法检查通过。
+  Electron GUI 未实机冒烟（待确认：Windows 免安装版导出/ASR 复测）。

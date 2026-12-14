@@ -108,14 +108,14 @@
   "devDependencies": {
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^33.2.0",
-    "electron-builder": "^25.1.8",
+    "@vitejs/plugin-react": "^4.7.0",
+    "electron": "^44.12.2",
+    "electron-builder": "^26.18.0",
     "png-to-ico": "^3.0.2",
     "sharp": "^0.35.6",
     "typescript": "^5.6.3",
-    "vite": "^5.4.11",
-    "vitest": "^2.1.5"
+    "vite": "^6.4.6",
+    "vitest": "^3.2.7"
   },
   "main": "electron/main.cjs",
   "name": "philippines-ai-talking-video-editor",
@@ -139,5 +139,5 @@
     "pack:dir": "electron-builder --dir"
   },
   "type": "module",
-  "version": "0.5.0"
+  "version": "0.5.1"
 }

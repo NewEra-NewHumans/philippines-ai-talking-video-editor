@@ -35,6 +35,7 @@ import {
   createSegmenter, createFaceDetector, type BackgroundSettings, type CenterSample,
 } from './lib/background';
 import { WHISPER_MODELS, formatBytes, defaultLocalOnlySettings } from './lib/localOnly';
+import { sanitizeEditable } from './lib/projectImport';
 import {
   defaultAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
   type AudioFxSettings, type AudioChain,
@@ -62,15 +63,15 @@ const blankEditable = (): Editable => ({
   cuesTimeline: false,
 });
 function mergeEditable(raw: any): Editable {
+  // Imported/autosaved JSON is untrusted: sanitize before it reaches state.
   const b = blankEditable();
-  if (!raw || typeof raw !== 'object') return b;
-  return { ...b, ...raw,
-    filter: { ...b.filter, ...(raw.filter || {}) },
-    beauty: { ...b.beauty, ...(raw.beauty || {}) },
-    audioFx: { ...b.audioFx, ...(raw.audioFx || {}) },
-    background: { ...b.background, ...(raw.background || {}), bgImageUrl: '' },
-    qikou: coerceQikou(raw.qikou),
-    stickers: Array.isArray(raw.stickers) ? raw.stickers : [],
+  const s = sanitizeEditable(raw);
+  return { ...b, ...s,
+    filter: { ...b.filter, ...(s.filter as Partial<FilterSettings>) },
+    beauty: { ...b.beauty, ...(s.beauty as Partial<BeautySettings>) },
+    audioFx: { ...b.audioFx, ...(s.audioFx as Partial<AudioFxSettings>) },
+    background: { ...b.background, ...(s.background as Partial<BackgroundSettings>), bgImageUrl: '' },
+    qikou: coerceQikou(s.qikou),
   };
 }
 
@@ -1947,7 +1948,7 @@ export default function App() {
             <div className="row">
               <button onClick={() => download(`${projectName}.project.json`, new Blob([JSON.stringify({ projectId, projectName, createdAt, ed }, null, 2)], { type: 'application/json' }))}>{t('exportProjectJson')}</button>
               <label>{t('importJson')}<input type="file" accept=".json" onChange={async e => { const f = e.target.files?.[0]; if (!f) return;
-                const j = JSON.parse(await f.text()); setProjectName(j.projectName || t('importedProject')); patch(mergeEditable(j.ed)); }} /></label>
+                if (f.size > 20_000_000) { setNotice('项目文件过大（>20MB），已拒绝导入 / Project file too large'); return; } const j = JSON.parse(await f.text()); setProjectName(typeof j.projectName === 'string' ? j.projectName.slice(0, 200) : t('importedProject')); patch(mergeEditable(j.ed)); }} /></label>
             </div>
           </div>}
           {rightTab === 'Export' && <div>

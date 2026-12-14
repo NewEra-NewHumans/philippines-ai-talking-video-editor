@@ -74,6 +74,17 @@ export interface NetworkDecisionInput {
   cloudOptIn: boolean;
   /** The exact cloud endpoint the user configured (only this origin is allowed). */
   cloudEndpoint?: string;
+  /** True only in Vite dev mode; packaged builds must not reach localhost services. */
+  devServer?: boolean;
+}
+
+/** Cloud ASR endpoint must be HTTPS (API key + audio); http only for localhost dev. */
+export function isValidCloudEndpoint(endpoint: string): boolean {
+  let u: URL;
+  try { u = new URL(endpoint.trim()); } catch { return false; }
+  if (u.username || u.password) return false;
+  if (u.protocol === 'https:') return true;
+  return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
 }
 
 /**
@@ -88,12 +99,18 @@ export interface NetworkDecisionInput {
 export function isNetworkAllowed(input: NetworkDecisionInput): boolean {
   let u: URL;
   try { u = new URL(input.url); } catch { return false; }
-  if (['file:', 'blob:', 'data:', 'devtools:', 'chrome-extension:'].includes(u.protocol)) return true;
-  if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') return true; // Vite dev server
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
-  if (!input.localOnly) return true;
+  if (['file:', 'blob:', 'data:'].includes(u.protocol)) return true;
+  // Localhost only for the Vite dev server; in packaged builds a renderer
+  // must not be able to probe/call other local services (SSRF).
+  if (input.devServer && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true;
+  if (!input.localOnly) return u.protocol === 'https:' || u.protocol === 'http:';
+  if (u.protocol !== 'https:') {
+    // Sole http exception: user-configured localhost cloud endpoint (dev).
+    return !!(input.cloudOptIn && input.cloudEndpoint && isValidCloudEndpoint(input.cloudEndpoint)
+      && u.origin === new URL(input.cloudEndpoint).origin);
+  }
   if (input.modelDownloadActive && (MODEL_DOWNLOAD_HOSTS as readonly string[]).includes(u.hostname)) return true;
-  if (input.cloudOptIn && input.cloudEndpoint) {
+  if (input.cloudOptIn && input.cloudEndpoint && isValidCloudEndpoint(input.cloudEndpoint)) {
     try { return u.origin === new URL(input.cloudEndpoint).origin; } catch { return false; }
   }
   return false;

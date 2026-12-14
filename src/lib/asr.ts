@@ -6,6 +6,8 @@
  * No transcription is ever faked; missing model/key surfaces as an error.
  */
 
+import { isValidCloudEndpoint } from './localOnly';
+
 export interface AsrWord { word: string; start: number; end: number; probability?: number; }
 export interface AsrSegment {
   start: number; end: number; text: string;
@@ -139,6 +141,7 @@ export interface CloudJob {
 
 /** Upload WAV to an OpenAI-compatible transcription endpoint. Cancellable via AbortSignal. */
 export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
+  if (!isValidCloudEndpoint(job.endpoint)) throw new Error('Cloud endpoint must be a valid HTTPS URL (http is only allowed for localhost) — the API key and audio must never travel in plaintext.');
   if (!job.endpoint.trim()) throw new Error('Cloud endpoint is empty. Set it in Settings (e.g. https://api.openai.com/v1/audio/transcriptions).');
   if (!job.apiKey.trim()) throw new Error('Cloud API key is empty. Paste your key in Settings — it is stored only in this browser.');
   const form = new FormData();
