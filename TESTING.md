@@ -123,3 +123,21 @@ raw JSON/WAV/logs in benchmark/. No ground-truth script, so no WER claimed.
   `npm run preview` 冒烟 HTTP 200；Electron 44.12.2 二进制本机可运行
   （--version 正常），main.cjs/preload.cjs 语法检查通过。
   Electron GUI 未实机冒烟（待确认：Windows 免安装版导出/ASR 复测）。
+
+## GitHub Release 自动发布（2026-12-14）
+
+- workflow 新增 release job（needs windows+macos，ubuntu-latest，
+  仅该 job `contents: write`，顶层仍 `contents: read`）：download-artifact
+  两包后用 runner 预装的官方 `gh` CLI 创建/更新 Release，上传四种包
+  （Win Setup exe、Win 免安装 exe、mac dmg arm64/x64、mac zip arm64/x64，
+  通配收集，少于 4 个文件则失败）。
+- 触发：push tag `v*` 用 tag 名；workflow_dispatch 新增 version input
+  （默认 v0.5.1）。version 经 env 传入并校验 `^v[0-9]+\.[0-9]+\.[0-9]+$`，
+  不拼进 run 脚本（防注入）。Release 已存在时 `gh release edit` 更新说明 +
+  `gh release upload --clobber` 覆盖资产，不报错。
+- Release 说明内嵌 workflow heredoc（中文：下载哪个包、未签名绕过、
+  模型首次下载后离线、本地不上传、已知限制），不需额外同步说明文件。
+- 本地验证：YAML 解析通过；抽出 release 脚本用 stub `gh` + 假产物模拟
+  四场景——手动 v0.5.1 首次创建、重跑已存在 Release（edit+upload --clobber）、
+  tag 推送、注入式 version 被拒（exit 1），参数拼装均正确。
+  真实发布待 Maria 网页端同步 workflow 后 Run workflow 验证。

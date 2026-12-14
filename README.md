@@ -32,6 +32,9 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 
 ## 📥 下载与安装
 
+👉 **[前往 Releases 页面下载最新版](https://github.com/NewEra-NewHumans/philippines-ai-talking-video-editor/releases/latest)**
+（Windows 安装版 / 免安装版、macOS DMG / 免安装版，四种包都在每个 Release 里）
+
 | 版本 | 文件 |
 |---|---|
 | Windows 安装版 | `菲律宾AI真人口播剪辑-Setup-{版本}.exe` |
@@ -83,7 +86,9 @@ npm run electron   # 桌面版（先 build）
 - Windows：双击 `build-windows.bat` → `release/` 出 NSIS 安装版 + 免安装版
 - macOS：`./build-macos.sh` → `release/` 出 DMG + ZIP（arm64 + x64）
 - 无双系统：GitHub Actions 工作流 `.github/workflows/release.yml`
-  在 windows-latest + macos-latest 上构建全部四种产物（手动触发或推 `v*` 标签）
+  在 windows-latest + macos-latest 上构建全部四种产物，并自动发布到
+  GitHub Releases（Actions 页手动 Run workflow 填版本号，或推 `v*` 标签；
+  Release 已存在则覆盖资产更新）
 
 ASR sidecar 用 PyInstaller 打成单文件二进制随包分发（`sidecar/asr_sidecar.spec`），
 用户无需安装 Python；FFmpeg 用 ffmpeg-static 按平台打包（GPL 许可证随包附带）。
