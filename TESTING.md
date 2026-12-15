@@ -238,6 +238,12 @@ tl 0.989, 537 words — same as reference analysis), real pipeline code:
   live generation NOT tested （待接入 until Maria configures her API).
 - `npm test` 117/117 (10 new viral tests); `npm run build` passed.
 
+## v0.6.2 (2026-12-15) — close-window crash fix
+
+- Maria: closing v0.6.1 during/after model download popped main-process `TypeError: Object has been destroyed` at WebContents.send (download stream callback).
+- Fix: all progress sends go through `safeSend` (isDestroyed check + try/catch, electron/ipc-guard.cjs); window close / before-quit aborts in-flight model downloads (req/res/write stream destroyed, .part kept for resume) and kills ASR/ffmpeg child processes.
+- Regression tests tests/ipc-guard-062.test.ts (destroyed sender, throwing send, abort destroys streams).
+
 ## v0.6.1 (2026-12-15) — Maria playback/ASR emergency fix
 - Report: Windows v0.6.0, imported video shows picture but does not play
   (button stuck on Pause, time only moves by scrubbing, no sound); medium

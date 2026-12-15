@@ -18,6 +18,18 @@ const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { safeSend, abortDownload } = require('./ipc-guard.cjs');
+/* Long-task registries, cleaned up on window close / before-quit so no
+   progress callback fires into a destroyed webContents. */
+const childProcesses = new Set();
+function trackProc(proc){ childProcesses.add(proc); proc.on('close',()=>childProcesses.delete(proc)); proc.on('error',()=>childProcesses.delete(proc)); return proc; }
+function cleanupLongTasks(){
+  for (const c of downloadControls.values()) abortDownload(c);
+  for (const proc of asrJobs.values()) { try{proc.kill();}catch{} }
+  asrJobs.clear();
+  for (const proc of childProcesses) { try{proc.kill();}catch{} }
+  childProcesses.clear();
+}
 
 /* ---------------- data / models directories (installed vs portable) ---------------- */
 // Mirrors resolveDataDirs() in src/lib/localOnly.ts (unit-tested there).
@@ -97,6 +109,7 @@ function installNetworkGuard() {
   });
 }
 
+let mainWindow = null;
 function createWindow() {
   const win = new BrowserWindow({ width: 1600, height: 980, title: '菲律宾AI真人口播剪辑 · Philippines AI Talking Video Editor', backgroundColor: '#0f1117',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true,
@@ -107,6 +120,8 @@ function createWindow() {
     const dev = process.env.VITE_DEV_SERVER_URL;
     if (!(url.startsWith('file://') || (dev && url.startsWith(dev)))) e.preventDefault();
   });
+  mainWindow = win;
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null; cleanupLongTasks(); });
   if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL);
   else win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
 }
@@ -119,6 +134,7 @@ app.whenReady().then(() => {
   createWindow();
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', cleanupLongTasks);
 
 handle('app-info', async () => ({
   platform: process.platform, arch: process.arch, version: app.getVersion(),
@@ -171,7 +187,7 @@ handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
       return resolve({ ok: false, error: 'Network URLs are not allowed in ffmpeg export (local-only).' });
   }
   const bin = ffmpegPath() || 'ffmpeg';
-  const proc = spawn(bin, rest); let err = '';
+  const proc = trackProc(spawn(bin, rest)); let err = '';
   proc.stderr.on('data', d => { err = (err + d.toString()).slice(-8000); });
   proc.on('error', e => resolve({ ok: false, error: `ffmpeg not available (${bin}): ${e}. Bundled ffmpeg is included in packaged builds; in dev run npm install.` }));
   proc.on('close', code => resolve({ ok: code === 0, error: code === 0 ? '' : err.slice(-2000) }));
@@ -196,7 +212,7 @@ handle('transcode-preview', async (_e, filePath) => {
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', out];
   return new Promise((resolve) => {
-    const proc = spawn(bin, args); let err = '';
+    const proc = trackProc(spawn(bin, args)); let err = '';
     proc.stderr.on('data', d => { err = (err + d.toString()).slice(-8000); });
     proc.on('error', e => resolve({ ok: false, error: `ffmpeg not available (${bin}): ${e}` }));
     proc.on('close', code => resolve(code === 0 && fs.existsSync(out)
@@ -261,14 +277,15 @@ function assertModelHost(url) {
     throw new Error(`Refusing non-allowlisted download URL host: ${u.hostname}`);
   return u;
 }
-function httpsGetJson(url, redirects = 0) {
+function httpsGetJson(url, redirects = 0, control = null) {
   return new Promise((resolve, reject) => {
     try { assertModelHost(url); } catch (e) { return reject(e); }
     if (redirects > 5) return reject(new Error('Too many redirects fetching model metadata'));
-    https.get(url, { headers: { 'User-Agent': 'ph-ai-talking-editor' } }, (res) => {
+    const req = https.get(url, { headers: { 'User-Agent': 'ph-ai-talking-editor' } }, (res) => {
+      if (control) { control.req = req; control.res = res; control.abort = () => reject(new Error('cancelled')); }
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        return httpsGetJson(new URL(res.headers.location, url).href, redirects + 1).then(resolve, reject);
+        return httpsGetJson(new URL(res.headers.location, url).href, redirects + 1, control).then(resolve, reject);
       }
       let buf = '';
       res.on('data', d => { buf += d; if (buf.length > 5_000_000) { res.destroy(); reject(new Error('Model metadata response too large')); } });
@@ -276,13 +293,20 @@ function httpsGetJson(url, redirects = 0) {
         if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
         try { resolve(JSON.parse(buf)); } catch (e) { reject(e); }
       });
-    }).on('error', reject);
+    });
+    if (control) control.req = req;
+    req.on('error', (e) => reject(control && control.cancelled ? new Error('cancelled') : e));
   });
 }
 
 /** Download one file with resume (.part + Range), progress callback, cancel flag. */
 function downloadFile(url, dest, onBytes, control, maxBytes = 0, redirects = 0) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve0, reject0) => {
+    let settled = false;
+    const resolve = (v) => { if (!settled) { settled = true; resolve0(v); } };
+    const reject = (e) => { if (!settled) { settled = true; reject0(control.cancelled ? Object.assign(new Error('cancelled'),{cancelled:true}) : e); } };
+    control.abort = () => resolve({ cancelled: true });
+    if (control.cancelled) return resolve({ cancelled: true });
     try { assertModelHost(url); } catch (e) { return reject(e); }
     if (redirects > 5) return reject(new Error('Too many redirects downloading model file'));
     const part = dest + '.part';
@@ -311,8 +335,10 @@ function downloadFile(url, dest, onBytes, control, maxBytes = 0, redirects = 0) 
         res.resume();
         return reject(new Error(`HTTP ${res.statusCode} downloading ${path.basename(dest)} from ${new URL(url).hostname}`));
       }
+      control.res = res;
       const append = res.statusCode === 206 && existing > 0;
       const out = fs.createWriteStream(part, { flags: append ? 'a' : 'w' });
+      control.out = out;
       let received = append ? existing : 0;
       control.req = req;
       res.on('data', (chunk) => {
@@ -345,7 +371,7 @@ function sha256File(file) {
 const downloadControls = new Map(); // modelId -> {cancelled, req}
 handle('model-cancel', async (_e, id) => {
   const c = downloadControls.get(id);
-  if (c) { c.cancelled = true; try { c.req && c.req.destroy(); } catch { /* noop */ } }
+  if (c) abortDownload(c);
   return { ok: true };
 });
 
@@ -357,13 +383,13 @@ handle('model-download', async (event, id) => {
     return { ok: false, error: `Not enough free disk space in ${MODELS_DIR} (need ~${Math.round(entry.approxBytes / 1e6)} MB).` };
   const dir = modelDirOf(id);
   fs.mkdirSync(dir, { recursive: true });
-  const control = { cancelled: false, req: null };
+  const control = { cancelled: false, req: null, res: null, out: null, abort: null };
   downloadControls.set(id, control);
   modelDownloadActive = true;
-  const send = (pct, stage) => event.sender.send('model-progress', { id, pct, stage });
+  const send = (pct, stage) => safeSend(event.sender, 'model-progress', { id, pct, stage });
   try {
     send(1, 'fetching file list');
-    const meta = await httpsGetJson(`https://huggingface.co/api/models/${entry.repo}?blobs=true`);
+    const meta = await httpsGetJson(`https://huggingface.co/api/models/${entry.repo}?blobs=true`, 0, control);
     const siblings = (meta.siblings || []).filter(s =>
       ['config.json', 'model.bin', 'tokenizer.json', 'vocabulary.txt', 'vocabulary.json'].includes(s.rfilename));
     if (!siblings.some(s => s.rfilename === 'model.bin')) throw new Error('model.bin not found in repo listing');
@@ -412,6 +438,7 @@ handle('model-download', async (event, id) => {
     send(100, 'done');
     return { ok: true, status: modelStatus(entry) };
   } catch (e) {
+    if (control.cancelled) return { ok: false, cancelled: true, error: 'Download paused — partial files kept, download again to resume.' };
     return { ok: false, error: String(e && e.message || e) };
   } finally {
     modelDownloadActive = false;
@@ -449,7 +476,7 @@ function sidecarCommand() {
 }
 function runSidecarCheck(cmd, prefix) {
   return new Promise((resolve) => {
-    const proc = spawn(cmd, [...prefix, '--check'], { env: sidecarEnv() });
+    const proc = trackProc(spawn(cmd, [...prefix, '--check'], { env: sidecarEnv() }));
     let buf = '', spawnError = null;
     proc.stdout.on('data', d => { buf += d.toString(); });
     proc.stderr.on('data', () => {});
@@ -525,7 +552,7 @@ handle('asr-transcribe', async (event, payload) => {
   if (vadFilter) args.push('--vad');
 
   let result = null, sidecarError = null;
-  const proc = spawn(sc.cmd, args, { env: sidecarEnv() });
+  const proc = trackProc(spawn(sc.cmd, args, { env: sidecarEnv() }));
   if (jobId) asrJobs.set(jobId, proc);
   const outcome = await new Promise((resolve) => {
     let buf = '', stderr = '';
@@ -536,7 +563,7 @@ handle('asr-transcribe', async (event, payload) => {
         const line = buf.slice(0, idx).trim(); buf = buf.slice(idx + 1);
         if (!line) continue;
         let msg; try { msg = JSON.parse(line); } catch { continue; }
-        if (msg.type === 'progress') event.sender.send('asr-progress', { jobId, stage: msg.stage, pct: msg.pct });
+        if (msg.type === 'progress') safeSend(event.sender, 'asr-progress', { jobId, stage: msg.stage, pct: msg.pct });
         else if (msg.type === 'result') result = msg.transcript;
         else if (msg.type === 'error') sidecarError = msg.message;
       }
