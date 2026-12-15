@@ -7,7 +7,7 @@ import { generateDynamicZoom } from './lib/zoom';
 import { buildFfmpegCommand, heuristicCategory } from './lib/ffmpeg';
 import {
   LANGUAGE_MODES, LOCAL_MODELS, languageMode, defaultAsrSettings, encodeWav16k,
-  transcribeCloud, desktopBridge, bytesToBase64,
+  transcribeCloud, desktopBridge, bytesToBase64, pickInstalledModel,
   type AsrSettings, type Transcript,
 } from './lib/asr';
 import {
@@ -37,6 +37,7 @@ import {
 } from './lib/background';
 import { WHISPER_MODELS, formatBytes, defaultLocalOnlySettings } from './lib/localOnly';
 import { sanitizeEditable } from './lib/projectImport';
+import { newStallState, stallTick, type StallState } from './lib/playback';
 import {
   defaultAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
   type AudioFxSettings, type AudioChain,
@@ -230,10 +231,71 @@ export default function App() {
     const v = videoRef.current; if (!v || !ed.clips.length) return;
     const { idx, src } = timelineToSource(clamped); clipIdxRef.current = idx; v.currentTime = src;
   }
+  const [playProblem, setPlayProblem] = useState(false);
+  const stallRef = useRef<StallState>(newStallState(Date.now(), 0));
+  /** Play with honest failure handling: never leave UI showing "Pause"
+   *  while the element is actually paused/frozen (v0.6.0 bug). */
+  async function safePlay(): Promise<boolean> {
+    const v = videoRef.current; if (!v) return false;
+    v.muted = false; v.volume = volume;
+    if (audioCtxRef.current?.state === 'suspended') audioCtxRef.current.resume().catch(() => {});
+    try {
+      await v.play();
+      setPlaying(true); setPlayProblem(false);
+      stallRef.current = newStallState(Date.now(), v.currentTime);
+      return true;
+    } catch (e: any) {
+      setPlaying(false); setPlayProblem(true);
+      setNotice(t('playFailed', { msg: `${e?.name || 'Error'}: ${String(e?.message || e).slice(0, 120)}` }));
+      return false;
+    }
+  }
   function togglePlay() {
     const v = videoRef.current; if (!v) return;
-    if (playing) { v.pause(); setPlaying(false); }
-    else { if (playhead >= total - 0.05) seek(0); v.play(); setPlaying(true); }
+    if (playing && !v.paused) { v.pause(); setPlaying(false); }
+    else { if (playhead >= total - 0.05) seek(0); void safePlay(); }
+  }
+  // Watchdog: if UI says playing but the media clock is frozen (codec stall,
+  // suspended WebAudio graph, seek loop), recover once via direct-audio
+  // replay, then pause with a clear error + transcode-fix offer.
+  useEffect(() => {
+    if (!playing) return;
+    const iv = setInterval(() => {
+      const v = videoRef.current; if (!v || exporting) return;
+      const { verdict, state } = stallTick(stallRef.current, Date.now(), true, v.paused, v.currentTime);
+      stallRef.current = state;
+      if (verdict === 'recover') {
+        setNotice(t('playRecovering'));
+        // direct-audio fallback: bypass any processing chain
+        if (mediaSrcRef.current && audioCtxRef.current) {
+          try { mediaSrcRef.current.disconnect(); mediaSrcRef.current.connect(audioCtxRef.current.destination); } catch { /* noop */ }
+          audioCtxRef.current.resume().catch(() => {});
+        }
+        v.muted = false; v.volume = volume;
+        v.play().catch(() => {});
+      } else if (verdict === 'give-up') {
+        v.pause(); setPlaying(false); setPlayProblem(true);
+        setNotice(t('playStalled'));
+      }
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [playing, exporting, volume]); // eslint-disable-line react-hooks/exhaustive-deps
+  async function transcodeFix() {
+    const file = fileRef.current;
+    if (!file || !desktop?.transcodePreview) return;
+    const filePath = desktop.getPathForFile?.(file) || '';
+    if (!filePath) { setNotice(t('transcodeFailed', { msg: 'no file path' })); return; }
+    setBusy(t('transcodeFixing'));
+    try {
+      const r = await desktop.transcodePreview(filePath);
+      if (!r?.ok || !r.url) throw new Error(r?.error || 'transcode failed');
+      const fixedUrl: string = r.url;
+      setSource(s => (s ? { ...s, url: fixedUrl } : s));
+      setPlayProblem(false); seek(0);
+      setNotice(t('transcodeFixed'));
+    } catch (e: any) {
+      setNotice(t('transcodeFailed', { msg: String(e?.message || e).slice(0, 300) }));
+    } finally { setBusy(''); }
   }
   function onTimeUpdate() {
     const v = videoRef.current; if (!v || !ed.clips.length) return;
@@ -391,6 +453,11 @@ export default function App() {
   }
 
   function finishTranscript(tr: Transcript) {
+    if (!tr.words?.length && !(tr.text || '').trim()) {
+      setAsrJob(j => ({ ...j, error: t('asrEmptyResult') }));
+      setNotice(t('asrEmptyResult'));
+      return;
+    }
     setTranscript(tr);
     const rawCues = segmentsToCues(tr.segments);
     const alreadyCut = source ? ed.clips.reduce((a, c) => a + c.out - c.in, 0) < source.duration - 0.5 : false;
@@ -430,10 +497,27 @@ export default function App() {
           const { samples, sampleRate } = await decodeAudio(fileRef.current);
           wavBase64 = bytesToBase64(encodeWav16k(samples, sampleRate));
         }
-        setAsrJob(j => ({ ...j, stage: t('startingLocalWhisper', { model: asr.localModel }), pct: 8 }));
+        // Use an actually-downloaded model: if the selected one is missing
+        // (e.g. medium downloaded, default still small) switch automatically
+        // instead of failing; if none downloaded, say so clearly.
+        let useModel = asr.localModel;
+        if (desktop.modelsList) {
+          try {
+            const info = await desktop.modelsList();
+            const installed = (info?.models || []).filter((m: any) => m.installed).map((m: any) => m.id);
+            const picked = pickInstalledModel(asr.localModel, installed);
+            if (!picked) throw new Error(t('asrNoModel'));
+            if (picked !== asr.localModel) {
+              setNotice(t('asrModelSwitched', { from: asr.localModel, to: picked }));
+              setAsr(a => ({ ...a, localModel: picked }));
+              useModel = picked;
+            }
+          } catch (e: any) { if (String(e?.message).includes(t('asrNoModel').slice(0, 12))) throw e; }
+        }
+        setAsrJob(j => ({ ...j, stage: t('startingLocalWhisper', { model: useModel }), pct: 8 }));
         const r = await desktop.asrTranscribe({
           jobId, filePath: filePath || undefined, wavBase64,
-          model: asr.localModel, language: mode.whisperLang, prompt: mode.prompt,
+          model: useModel, language: mode.whisperLang, prompt: mode.prompt,
           device: asr.localDevice, vadFilter: asr.vadFilter,
         });
         if (!r.ok || !r.transcript) throw new Error(r.error ? localizeError(t, lang, r.error) : t('localTranscribeFailed'));
@@ -542,7 +626,7 @@ export default function App() {
     const ctx = cv.getContext('2d')!;
     const stream = cv.captureStream(30);
     try { // route element audio (through voice-enhance chain when on) into the recording
-      const graph = ensureAudioGraph();
+      const graph = ensureAudioGraph(true);
       if (!graph) throw new Error('no-audio');
       const dest = graph.ctx.createMediaStreamDestination();
       if (ed.audioFx.enabled) graph.chain.output.connect(dest);
@@ -558,7 +642,7 @@ export default function App() {
     rec.start(200); v.play(); setPlaying(true);
     const placementAudios: HTMLAudioElement[] = [];
     try {
-      const graph = ensureAudioGraph();
+      const graph = ensureAudioGraph(true);
       const dest = (window as any).__phExportDest as MediaStreamAudioDestinationNode | undefined;
       if (graph && dest) {
         for (const pl of ed.placements) {
@@ -994,9 +1078,13 @@ export default function App() {
   const audioChainRef = useRef<AudioChain | null>(null);
   const stickerImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [normGainDb, setNormGainDb] = useState(0);
-  function ensureAudioGraph(): { ctx: AudioContext; chain: AudioChain } | null {
+  function ensureAudioGraph(force = false): { ctx: AudioContext; chain: AudioChain } | null {
     const v = videoRef.current;
     if (!v) return null;
+    // Default preview is direct/native audio: never hijack the element into
+    // WebAudio unless voice-enhance is on (or export forces capture). A
+    // suspended context otherwise silences preview (v0.6.0 report).
+    if (!force && !edRef.current.audioFx.enabled && !mediaSrcRef.current) return null;
     if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
     const actx = audioCtxRef.current;
     if (!mediaSrcRef.current) mediaSrcRef.current = actx.createMediaElementSource(v);
@@ -1950,7 +2038,11 @@ export default function App() {
                 opacity: fadeAlpha(ed.filter, playhead, total) }}>
                 <video ref={videoRef} className="main" src={source.url} onTimeUpdate={onTimeUpdate}
                   style={ed.background.mode !== 'none' ? { opacity: 0 } : undefined}
-                  onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} playsInline />
+                  onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+                  onError={() => { setPlaying(false); setPlayProblem(true);
+                    setNotice(t('playError', { code: videoRef.current?.error?.code ?? '?' })); }}
+                  onLoadedMetadata={e => { e.currentTarget.muted = false; e.currentTarget.volume = volume; }}
+                  playsInline />
               </div>
               {ed.background.mode !== 'none' &&
                 <canvas ref={bgCanvasRef} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }} />}
@@ -2016,7 +2108,9 @@ export default function App() {
             <input type="range" min={0} max={Math.max(0.1, total)} step={0.05} value={playhead} style={{ width: 220 }}
               onChange={e => seek(+e.target.value)} />
             <label>{t('volume')}<input type="range" min={0} max={1} step={0.05} value={volume}
-              onChange={e => { setVolume(+e.target.value); if (videoRef.current) videoRef.current.volume = +e.target.value; }} /></label>
+              onChange={e => { setVolume(+e.target.value); if (videoRef.current) { videoRef.current.muted = false; videoRef.current.volume = +e.target.value; } }} /></label>
+            {playProblem && desktop?.transcodePreview &&
+              <button className="primary" onClick={transcodeFix}>{t('transcodeFixBtn')}</button>}
             <button onClick={() => videoRef.current?.requestFullscreen?.()}>{t('fullscreen')}</button>
             {(['9:16', '16:9', '1:1'] as Aspect[]).map(a =>
               <button key={a} className={ed.aspect === a ? 'primary' : ''} onClick={() => patch({ aspect: a })}>{a}</button>)}

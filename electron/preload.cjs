@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('desktop', {
   isElectron: true,
   ffmpegExport: (args) => ipcRenderer.invoke('ffmpeg-export', args),
+  transcodePreview: (filePath) => ipcRenderer.invoke('transcode-preview', filePath),
   pickSavePath: () => ipcRenderer.invoke('pick-save-path'),
   // Electron 32+ removed File.path; webUtils is the supported way to get a real path.
   getPathForFile: (file) => { try { return webUtils.getPathForFile(file); } catch { return ''; } },

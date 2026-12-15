@@ -176,6 +176,34 @@ handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
   proc.on('error', e => resolve({ ok: false, error: `ffmpeg not available (${bin}): ${e}. Bundled ffmpeg is included in packaged builds; in dev run npm install.` }));
   proc.on('close', code => resolve({ ok: code === 0, error: code === 0 ? '' : err.slice(-2000) }));
 }));
+/* Playback repair: transcode an incompatible-codec video (H.265/exotic
+   audio that Chromium shows a frame for but cannot play) to a compatible
+   H.264/AAC preview with bundled ffmpeg. Fixed args only; original file is
+   never modified; output cached under DATA_DIR/preview-cache. */
+handle('transcode-preview', async (_e, filePath) => {
+  if (typeof filePath !== 'string' || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile())
+    return { ok: false, error: 'Video file not found.' };
+  const cacheDir = path.join(DATA_DIR, 'preview-cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const key = crypto.createHash('sha256')
+    .update(filePath + ':' + fs.statSync(filePath).size + ':' + fs.statSync(filePath).mtimeMs)
+    .digest('hex').slice(0, 24);
+  const out = path.join(cacheDir, `preview-${key}.mp4`);
+  const url = require('url').pathToFileURL(out).href;
+  if (fs.existsSync(out) && fs.statSync(out).size > 0) return { ok: true, url, cached: true };
+  const bin = ffmpegPath() || 'ffmpeg';
+  const args = ['-y', '-i', filePath, '-map', '0:v:0', '-map', '0:a:0?',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', out];
+  return new Promise((resolve) => {
+    const proc = spawn(bin, args); let err = '';
+    proc.stderr.on('data', d => { err = (err + d.toString()).slice(-8000); });
+    proc.on('error', e => resolve({ ok: false, error: `ffmpeg not available (${bin}): ${e}` }));
+    proc.on('close', code => resolve(code === 0 && fs.existsSync(out)
+      ? { ok: true, url }
+      : { ok: false, error: err.slice(-1200) || `ffmpeg exited ${code}` }));
+  });
+});
 handle('pick-save-path', async () => {
   const r = await dialog.showSaveDialog({ filters: [{ name: 'MP4 Video', extensions: ['mp4'] }] });
   return r.canceled ? null : r.filePath;

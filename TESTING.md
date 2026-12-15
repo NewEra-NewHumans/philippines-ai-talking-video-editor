@@ -237,3 +237,31 @@ tl 0.989, 537 words — same as reference analysis), real pipeline code:
   provider error handling, off/no-key/non-https refusal. No real key —
   live generation NOT tested （待接入 until Maria configures her API).
 - `npm test` 117/117 (10 new viral tests); `npm run build` passed.
+
+## v0.6.1 (2026-12-15) — Maria playback/ASR emergency fix
+- Report: Windows v0.6.0, imported video shows picture but does not play
+  (button stuck on Pause, time only moves by scrubbing, no sound); medium
+  model downloaded+verified but no transcript.
+- Confirmed code defects: (1) togglePlay set playing=true optimistically and
+  ignored the v.play() promise rejection — UI/element state desync, silent
+  freeze; (2) audio-enhance graph hijacked the media element into WebAudio
+  even when disabled (setAudioFx), a suspended AudioContext then silences
+  preview; (3) ASR device=auto picks CUDA whenever an NVIDIA GPU exists, but
+  the bundled sidecar lacks cuBLAS/cuDNN DLLs on typical Windows installs, so
+  load/transcribe failed with no CPU fallback; (4) selected model (default
+  small) missing while medium downloaded = hard failure.
+- Fixes: safePlay with error notice + state reset; stall watchdog
+  (src/lib/playback.ts) auto-recovers once via direct-audio replay, then
+  pauses with clear error; one-click transcode-preview IPC (bundled ffmpeg,
+  fixed args, H.264/AAC cache, original untouched) for incompatible codecs;
+  audio graph only created when enhance on or export forces capture; volume
+  slider unmutes; sidecar CUDA->CPU auto fallback in auto mode (lazy segment
+  iteration consumed inside attempt so DLL errors are caught); renderer
+  auto-switches to an installed model, clear no-model / empty-result errors.
+- Verification: npm test 125/125 (8 new playback/model-pick), build passed,
+  main/preload syntax ok. Sidecar CLI real runs: sample wav small/cpu ok;
+  benchmark/video1.wav (3:01 Tagalog) small/auto full transcript ok (84.3s);
+  explicit cuda failure now returns a clear actionable error. Transcode
+  command verified locally: synthetic HEVC/AAC -> H.264/AAC preview.
+- Not verified: Maria's exact file codec and Windows GUI playback (needs her
+  machine); CUDA fallback path logic reviewed but no NVIDIA GPU here.

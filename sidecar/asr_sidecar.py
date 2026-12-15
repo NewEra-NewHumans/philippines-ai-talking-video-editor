@@ -97,7 +97,6 @@ def main():
             device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
         except Exception:
             device = "cpu"
-    compute_type = "float16" if device == "cuda" else "int8"
 
     started = time.time()
     import os
@@ -108,20 +107,18 @@ def main():
              f"(missing {os.path.join(args.model_dir, 'model.bin')}). "
              "Open Settings -> Model manager and download it once; "
              "after that, transcription works fully offline.")
-    emit({"type": "progress", "stage": f"Loading local model '{args.model}' on {device}…", "pct": 5})
-    try:
-        # local_files_only: never reach the network from the sidecar.
-        model = WhisperModel(model_ref, device=device, compute_type=compute_type,
-                             local_files_only=bool(args.model_dir))
-    except Exception as e:
-        fail("model-load-failed",
-             f"Could not load local model '{args.model}' on {device}: {e}. "
-             "Re-download it in Settings -> Model manager, check free disk space, "
-             "and (for CUDA) a working NVIDIA driver + CUDA/cuDNN. "
-             "Try a smaller model or device=cpu.")
 
-    emit({"type": "progress", "stage": "Transcribing…", "pct": 15})
-    try:
+    def attempt(dev):
+        """Load + transcribe on one device; raises on failure.
+        NOTE: segments_iter is lazy — CUDA library errors (missing
+        cublas64_12.dll / cuDNN on Windows, common with the bundled
+        sidecar) surface during iteration, so consume it fully here."""
+        from faster_whisper import WhisperModel
+        compute_type = "float16" if dev == "cuda" else "int8"
+        emit({"type": "progress", "stage": f"Loading local model '{args.model}' on {dev}…", "pct": 5})
+        model = WhisperModel(model_ref, device=dev, compute_type=compute_type,
+                             local_files_only=bool(args.model_dir))
+        emit({"type": "progress", "stage": "Transcribing…", "pct": 15})
         segments_iter, info = model.transcribe(
             args.input,
             language=args.language or None,
@@ -130,13 +127,8 @@ def main():
             vad_filter=args.vad,
             vad_parameters={"min_silence_duration_ms": 500} if args.vad else None,
         )
-    except Exception as e:
-        fail("transcribe-failed",
-             f"Transcription failed: {e}. The file may have no audio track or an unsupported codec.")
-
-    segments, words, texts = [], [], []
-    duration = float(getattr(info, "duration", 0) or 0)
-    try:
+        segments, words, texts = [], [], []
+        duration = float(getattr(info, "duration", 0) or 0)
         for seg in segments_iter:
             seg_words = []
             for w in (seg.words or []):
@@ -156,8 +148,33 @@ def main():
             if duration > 0:
                 pct = min(97, 15 + int(82 * seg.end / duration))
                 emit({"type": "progress", "stage": "Transcribing…", "pct": pct})
+        return segments, words, texts, info, duration
+
+    try:
+        segments, words, texts, info, duration = attempt(device)
     except Exception as e:
-        fail("transcribe-failed", f"Transcription failed while decoding: {e}")
+        if device == "cuda" and args.device != "cuda":
+            # auto mode: GPU present but CUDA runtime incomplete is the
+            # common Windows case — fall back to CPU instead of failing.
+            emit({"type": "progress",
+                  "stage": f"GPU recognition unavailable ({e}); retrying on CPU…",
+                  "pct": 10})
+            device = "cpu"
+            try:
+                segments, words, texts, info, duration = attempt(device)
+            except Exception as e2:
+                fail("transcribe-failed",
+                     f"Transcription failed on GPU and CPU: {e2}. "
+                     "The file may have no audio track or an unsupported codec.")
+        elif device == "cuda":
+            fail("model-load-failed",
+                 f"Could not run local model '{args.model}' on cuda: {e}. "
+                 "Check the NVIDIA driver + CUDA/cuDNN, or set device to auto/cpu "
+                 "to fall back automatically.")
+        else:
+            fail("transcribe-failed",
+                 f"Transcription failed: {e}. "
+                 "The file may have no audio track or an unsupported codec.")
 
     transcript = {
         "text": " ".join(t for t in texts if t).strip(),

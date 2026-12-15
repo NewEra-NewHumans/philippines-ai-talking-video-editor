@@ -70,6 +70,18 @@ export interface AsrSettings {
   cloudModel: string;
 }
 export const LOCAL_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3'];
+/**
+ * If the selected model is not downloaded but another one is (e.g. Maria
+ * downloaded medium while the default stayed small), transcribe with the
+ * installed one instead of failing. Preference: selected, then the largest
+ * installed. Returns null when nothing is installed. Pure — unit tested.
+ */
+export function pickInstalledModel(selected: string, installedIds: string[]): string | null {
+  if (installedIds.includes(selected)) return selected;
+  for (let i = LOCAL_MODELS.length - 1; i >= 0; i--)
+    if (installedIds.includes(LOCAL_MODELS[i])) return LOCAL_MODELS[i];
+  return null;
+}
 export const defaultAsrSettings = (): AsrSettings => ({
   provider: 'local', languageMode: 'taglish', localModel: 'small', localDevice: 'auto',
   vadFilter: true, cloudEndpoint: 'https://api.openai.com/v1/audio/transcriptions',
@@ -181,6 +193,7 @@ export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
 export interface DesktopBridge {
   isElectron: boolean;
   ffmpegExport?: (args: string[]) => Promise<any>;
+  transcodePreview?: (filePath: string) => Promise<{ ok: boolean; url?: string; error?: string }>;
   pickSavePath?: () => Promise<string | null>;
   getPathForFile?: (file: File) => string;
   asrCheck?: () => Promise<{ ok: boolean; python?: string; fasterWhisper?: string; cudaDevices?: number; error?: string }>;
