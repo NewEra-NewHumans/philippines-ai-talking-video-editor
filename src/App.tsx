@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Aspect, Clip, Cue, Keyframe, MediaItem, ProjectMeta, SoundItem, SoundPlacement, StickerItem } from './lib/types';
+import type { Aspect, BrollItem, Clip, Cue, Keyframe, MediaItem, ProjectMeta, SoundItem, SoundPlacement, StickerItem } from './lib/types';
 import { uid, fmt } from './lib/types';
 import { detectSilence, waveformPeaks, PRESETS, type Segment, type SilenceParams } from './lib/silence';
 import { parseSrt, cuesToSrt } from './lib/srt';
@@ -46,19 +46,28 @@ import {
   rippleMapTime, QIKOU_PRESETS, cuesSourceToTimeline,
   type QikouSettings, type QikouAnalysis,
 } from './lib/qikou';
+import {
+  VIRAL_RECIPE, SUBTITLE_PRESETS, shortPhraseCues, SCENE_ASSETS, sceneById, sceneSvgDataUrl,
+  BGM_TRACKS, SFX_DEFS, renderBgmSamples, renderSfxSamples, encodeWavMono,
+  planBroll, suggestCutTransitions, defaultImageGenSettings, generateImage,
+  type ImageGenSettings,
+} from './lib/viral';
 
 const TRANSITIONS = ['None','Fade','Flash','Zoom','Push','Blur','Spin','Glitch','Wipe','Slide','Cinematic'];
 const SOUND_CATS = ['Funny','Comedy','Surprise','Pop','Whoosh','Transition','Dramatic','Applause','Emotional','Cinematic','Background Music','Notification','Impact','Click','Uncategorized'];
 interface Editable {
   clips: Clip[]; cues: Cue[]; keyframes: Keyframe[]; placements: SoundPlacement[];
   aspect: Aspect; subSize: number; subColor: string; subBottom: number; highlight: string;
-  stickers: StickerItem[]; filter: FilterSettings; beauty: BeautySettings;
+  stickers: StickerItem[]; broll: BrollItem[];
+  subStyle: 'viral' | 'emphasis' | 'custom'; cardFrame: boolean; cardColor: string;
+  filter: FilterSettings; beauty: BeautySettings;
   audioFx: AudioFxSettings; background: BackgroundSettings; qikou: QikouSettings;
   cuesTimeline: boolean; // true after ripple 气口 cut: cue times are timeline times
 }
 const blankEditable = (): Editable => ({
   clips: [], cues: [], keyframes: [], placements: [], aspect: '9:16', subSize: 30,
-  subColor: '#ffffff', subBottom: 12, highlight: '', stickers: [],
+  subColor: '#ffffff', subBottom: 12, highlight: '', stickers: [], broll: [],
+  subStyle: 'custom', cardFrame: false, cardColor: '#f6c9d4',
   filter: defaultFilter(), beauty: defaultBeauty(), audioFx: defaultAudioFx(),
   background: defaultBackground(),
   qikou: (() => { try { return coerceQikou(JSON.parse(localStorage.getItem('ph-qikou-defaults') || 'null')); } catch { return defaultQikou(); } })(),
@@ -100,6 +109,14 @@ export default function App() {
   const [silResult, setSilResult] = useState<{ silence: Segment[]; kept: Segment[] } | null>(null);
   const [skipRemoved, setSkipRemoved] = useState(true);
   const [dynZoom, setDynZoom] = useState({ enabled: true, intensity: 1 }); // AI快剪默认开启动态缩放
+  const [brollPlan, setBrollPlan] = useState<BrollItem[]>([]);
+  const [cutFxOn, setCutFxOn] = useState(true);
+  const [imgGen, setImgGen] = useState<ImageGenSettings>(() => {
+    try { return { ...defaultImageGenSettings(), ...JSON.parse(localStorage.getItem('ph-imggen-settings') || '{}') }; }
+    catch { return defaultImageGenSettings(); }
+  });
+  const [imgGenBusy, setImgGenBusy] = useState('');
+  useEffect(() => { localStorage.setItem('ph-imggen-settings', JSON.stringify(imgGen)); }, [imgGen]);
   const [busy, setBusy] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportPct, setExportPct] = useState(0);
@@ -316,6 +333,7 @@ export default function App() {
       placements: rippleRemapItems(ed.placements.map(pl => ({ ...pl, start: toSource(pl.start) })), kept),
       stickers: rippleRemapItems(ed.stickers.map(st => ({ ...st, start: toSource(st.start), end: toSource(st.end) })), kept),
       keyframes: ed.keyframes.map(k => ({ ...k, time: rippleMapTime(toSource(k.time), kept) })),
+      broll: rippleRemapItems(ed.broll.map(b => ({ ...b, start: toSource(b.start), end: toSource(b.end) })), kept),
     };
   }
   function applySilenceCuts() {
@@ -530,12 +548,35 @@ export default function App() {
       if (ed.audioFx.enabled) graph.chain.output.connect(dest);
       else mediaSrcRef.current!.connect(dest);
       dest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
+      // BGM pad + placed SFX mixed in (ducked under voice like preview)
+      (window as any).__phExportDest = dest;
     } catch { setNotice(t('audioCaptureUnavailable')); }
     const rec = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm', videoBitsPerSecond: 8_000_000 });
     const chunks: Blob[] = []; rec.ondataavailable = e => chunks.push(e.data);
     const done = new Promise<Blob>(res => { rec.onstop = () => res(new Blob(chunks, { type: 'video/webm' })); });
     seek(0); await new Promise(r => setTimeout(r, 250));
     rec.start(200); v.play(); setPlaying(true);
+    const placementAudios: HTMLAudioElement[] = [];
+    try {
+      const graph = ensureAudioGraph();
+      const dest = (window as any).__phExportDest as MediaStreamAudioDestinationNode | undefined;
+      if (graph && dest) {
+        for (const pl of ed.placements) {
+          const snd = sounds.find(x => x.id === pl.soundId);
+          if (!snd) continue;
+          const a = new Audio(snd.url); a.crossOrigin = 'anonymous';
+          const srcNode = graph.ctx.createMediaElementSource(a);
+          const g = graph.ctx.createGain();
+          g.gain.value = pl.volume * (snd.category === 'Background Music' && ed.audioFx.enabled
+            ? duckGain(ed.audioFx.bgmDucking) : 1);
+          srcNode.connect(g); g.connect(dest);
+          placementAudios.push(a);
+          window.setTimeout(() => { a.play().catch(() => {}); }, Math.max(0, pl.start * 1000));
+        }
+      }
+    } catch { /* voice-only export still proceeds */ }
+    const brollImgs = new Map<string, HTMLImageElement>();
+    for (const b of ed.broll) { const u = brollImageUrl(b); if (u) brollImgs.set(b.id, Object.assign(new Image(), { src: u })); }
     const pip = media.find(m => m.id === pipId && m.kind === 'image');
     const pipImg = pip ? Object.assign(new Image(), { src: pip.url }) : null;
     await new Promise<void>(resolve => {
@@ -589,15 +630,50 @@ export default function App() {
           ctx.restore();
         }
         if (pipImg && pipImg.complete) ctx.drawImage(pipImg, cv.width * 0.64, cv.height * 0.68, cv.width * 0.32, cv.width * 0.32 * 0.75);
+        // B-roll inserts (split 上情景下人物 / full 全屏 / card 圆角卡片)
+        const bt = playheadRef.current;
+        const bb = curEd.broll.find(x => bt >= x.start && bt <= x.end);
+        const bimg = bb ? brollImgs.get(bb.id) : undefined;
+        if (bb && bimg?.complete && bimg.naturalWidth) {
+          const drawCoverRect = (x: number, y: number, w: number, h: number) => {
+            const sc = Math.max(w / bimg.naturalWidth, h / bimg.naturalHeight);
+            const dw = bimg.naturalWidth * sc, dh = bimg.naturalHeight * sc;
+            ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+            ctx.drawImage(bimg, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh); ctx.restore();
+          };
+          if (bb.layout === 'full') drawCoverRect(0, 0, cv.width, cv.height);
+          else if (bb.layout === 'card') {
+            ctx.fillStyle = curEd.cardColor;
+            ctx.fillRect(cv.width * 0.04, cv.height * 0.03, cv.width * 0.92, cv.height * 0.56);
+            drawCoverRect(cv.width * 0.07, cv.height * 0.05, cv.width * 0.86, cv.height * 0.52);
+          } else {
+            drawCoverRect(0, 0, cv.width, cv.height * 0.4);
+            ctx.fillStyle = 'rgba(255,255,255,.9)';
+            ctx.fillRect(0, cv.height * 0.4 - 3, cv.width, 3);
+          }
+        }
         const cue = cueRef.current;
-        if (cue) { ctx.font = `800 ${Math.round(cv.width * ed.subSize / 700)}px 'Segoe UI',sans-serif`; ctx.textAlign = 'center';
-          ctx.lineWidth = 6; ctx.strokeStyle = '#000'; const y = cv.height * (1 - ed.subBottom / 100);
-          cue.text.split('\n').forEach((line, i) => { ctx.strokeText(line, cv.width / 2, y + i * cv.width * 0.06); ctx.fillStyle = ed.subColor; ctx.fillText(line, cv.width / 2, y + i * cv.width * 0.06); }); }
+        if (cue) {
+          const preset = cue.style === 'emphasis' ? SUBTITLE_PRESETS.emphasis
+            : (cue.style === 'viral' || curEd.subStyle === 'viral') ? SUBTITLE_PRESETS.viral : null;
+          const size = preset ? Math.round(cv.width * preset.sizePx / 360)
+            : Math.round(cv.width * ed.subSize / 700);
+          ctx.font = `${preset ? preset.fontWeight : 800} ${size}px ${preset ? preset.fontFamily : "'Segoe UI',sans-serif"}`;
+          ctx.textAlign = 'center';
+          ctx.lineWidth = preset ? preset.strokeWidth * 2.4 : 6;
+          ctx.strokeStyle = preset ? preset.stroke : '#000';
+          const y = cv.height * (1 - (preset ? preset.bottomPct : ed.subBottom) / 100);
+          cue.text.split('\n').forEach((line, i) => { ctx.strokeText(line, cv.width / 2, y + i * size * 1.25);
+            ctx.fillStyle = preset ? preset.color : ed.subColor;
+            ctx.fillText(line, cv.width / 2, y + i * size * 1.25); });
+        }
         setExportPct(Math.min(100, Math.round(playheadRef.current / Math.max(0.1, total) * 100)));
         requestAnimationFrame(draw);
       }; draw();
     });
-    v.pause(); setPlaying(false); rec.stop();
+    v.pause(); setPlaying(false);
+    placementAudios.forEach(a => { try { a.pause(); } catch { /* noop */ } });
+    rec.stop();
     const blob = await done; setExporting(false);
     if (!cancelExportRef.current) { setExportUrl(URL.createObjectURL(blob)); setExportPct(100); }
   }
@@ -640,6 +716,133 @@ export default function App() {
     seek(0);
     setNotice(t('cutsAppliedSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec) }));
   }
+
+  /* ---- v0.6 爆款配方 / B-roll / 内置素材 / AI 生图 ---- */
+  const builtinSoundCache = useRef<Map<string, SoundItem>>(new Map());
+  function builtinBgmSound(trackId: string): SoundItem {
+    const cached = builtinSoundCache.current.get(trackId);
+    if (cached) return cached;
+    const track = BGM_TRACKS.find(x => x.id === trackId) || BGM_TRACKS[0];
+    const secs = 32;
+    const blob = new Blob([encodeWavMono(renderBgmSamples(track, secs)) as BlobPart], { type: 'audio/wav' });
+    const item: SoundItem = { id: `builtin-${track.id}`, name: `${lang === 'zh-CN' ? track.labelZh : track.labelEn} (built-in)`,
+      url: URL.createObjectURL(blob), duration: secs, format: 'WAV', category: 'Background Music',
+      keywords: `${track.mood} built-in generated royalty-free`, favorite: false };
+    builtinSoundCache.current.set(trackId, item);
+    setSounds(prev => prev.some(x => x.id === item.id) ? prev : [...prev, item]);
+    return item;
+  }
+  function builtinSfxSound(sfxId: string): SoundItem {
+    const cached = builtinSoundCache.current.get(sfxId);
+    if (cached) return cached;
+    const def = SFX_DEFS.find(x => x.id === sfxId) || SFX_DEFS[0];
+    const samples = renderSfxSamples(sfxId);
+    const blob = new Blob([encodeWavMono(samples) as BlobPart], { type: 'audio/wav' });
+    const item: SoundItem = { id: `builtin-${sfxId}`, name: `${lang === 'zh-CN' ? def.labelZh : def.labelEn} (built-in)`,
+      url: URL.createObjectURL(blob), duration: samples.length / 22050, format: 'WAV',
+      category: 'Transition', keywords: 'built-in generated royalty-free', favorite: false };
+    builtinSoundCache.current.set(sfxId, item);
+    setSounds(prev => prev.some(x => x.id === item.id) ? prev : [...prev, item]);
+    return item;
+  }
+  function insertScene(assetId: string, layout: BrollItem['layout']) {
+    const asset = sceneById(assetId); if (!asset) return;
+    const item: BrollItem = { id: uid(), start: playhead, end: Math.min(total || playhead + 4, playhead + 4),
+      layout, assetId, theme: asset.theme, label: asset.labelEn, imageUrl: '', prompt: '',
+      lineText: '', source: 'builtin' };
+    patch({ broll: [...ed.broll, item].sort((a, b) => a.start - b.start) });
+  }
+  function makeBrollPlan() {
+    if (!ed.cues.length) { setNotice(t('brollNoCues')); return; }
+    const cuesTl = ed.cuesTimeline ? ed.cues
+      : ed.cues.map(c => ({ ...c, start: sourceToTimeline(c.start) ?? -1, end: sourceToTimeline(c.end) ?? -1 }))
+          .filter(c => c.start >= 0);
+    const plan = planBroll(cuesTl, total);
+    setBrollPlan(plan);
+    setNotice(t('brollPlanReady', { n: plan.length }));
+  }
+  function applyBrollPlan(items: BrollItem[] = brollPlan) {
+    if (!items.length) return;
+    patch({ broll: [...ed.broll, ...items].sort((a, b) => a.start - b.start) });
+    setBrollPlan([]);
+    setNotice(t('brollApplied', { n: items.length }));
+  }
+  async function generateAiForBroll(item: BrollItem, inPlan: boolean) {
+    if (!imgGen.enabled || !imgGen.apiKey.trim()) { setNotice(t('imgGenPending')); return; }
+    setImgGenBusy(item.id); setNotice(t('imgGenGenerating'));
+    try {
+      const url = await generateImage(imgGen, item.prompt);
+      const done = { ...item, imageUrl: url, source: 'ai' as const };
+      setMedia(prev => [...prev, { id: uid(), name: `AI ${item.label}`, url, kind: 'image',
+        category: 'Cinematic', keywords: item.theme }]);
+      if (inPlan) setBrollPlan(prev => prev.map(x => x.id === item.id ? done : x));
+      else patch({ broll: edRef.current.broll.map(x => x.id === item.id ? done : x) });
+      setNotice(t('imgGenDone'));
+    } catch (e: any) {
+      setNotice(t('imgGenFailed', { msg: String(e?.message || e).slice(0, 140) }));
+    }
+    setImgGenBusy('');
+  }
+  function applyCutFx(base: Editable = ed): Editable {
+    const transitions = suggestCutTransitions(base.clips.length);
+    const whoosh = builtinSfxSound('sfx-whoosh');
+    let acc = 0; const placements = [...base.placements];
+    base.clips.forEach((c, i) => {
+      if (i > 0) placements.push({ id: uid(), soundId: whoosh.id, name: whoosh.name,
+        start: Math.max(0, acc - 0.25), volume: 0.5, fadeIn: 0.05, fadeOut: 0.1 });
+      acc += c.out - c.in;
+    });
+    return { ...base, placements,
+      clips: base.clips.map((c, i) => ({ ...c, transition: transitions[i], transitionDur: 0.35 })) };
+  }
+  /** P0 one-click viral recipe: strong 气口 + 120% framing + yellow short
+   *  subtitles + loudness -16 + BGM pad + semantic B-roll. One undo step. */
+  async function applyViralRecipe() {
+    if (!fileRef.current || !source) { setNotice(t('importVideoFirst')); return; }
+    setBusy(t('qikouAnalyzing'));
+    try {
+      const { samples, sampleRate } = await decodeAudio(fileRef.current);
+      const qikou = coerceQikou({ ...ed.qikou, ...VIRAL_RECIPE.qikou, syncSubtitleGaps: true });
+      const cuesForGaps = ed.cuesTimeline ? [] : ed.cues;
+      const r = analyzeQikou(samples, sampleRate, qikou, cuesForGaps);
+      setQikouAnalysis(r);
+      const nextClips = rippleClips(ed.clips, r.kept);
+      const rippled = rippleAll(r.kept, nextClips);
+      const keptTotal = nextClips.reduce((a, c) => a + c.out - c.in, 0);
+      // subtitles: short-phrase yellow preset (emphasis lines stay whole)
+      const cues = shortPhraseCues(rippled.cues);
+      // framing: 120% base + dynamic zoom around it
+      const dyn = peaks.length
+        ? generateDynamicZoom(peaks, source.duration, { intensity: dynZoom.intensity, baseScale: VIRAL_RECIPE.baseScale })
+            .map(k => ({ ...k, time: rippleMapTime(k.time, r.kept) }))
+        : [{ id: uid(), time: 0, scale: VIRAL_RECIPE.baseScale, x: 0, y: 0, source: 'dynzoom' }];
+      // BGM pad + loudness
+      const bgm = builtinBgmSound(BGM_TRACKS[0].id);
+      const placements = [...rippled.placements.filter(pl => pl.soundId !== bgm.id),
+        { id: uid(), soundId: bgm.id, name: bgm.name, start: 0,
+          volume: VIRAL_RECIPE.bgmVolume, fadeIn: 1, fadeOut: 2 }];
+      // semantic B-roll from the (already ripple-aligned) cues
+      const plan = cues.length ? planBroll(cues, keptTotal) : [];
+      let next: Editable = { ...ed, ...rippled, cues, qikou, aspect: VIRAL_RECIPE.aspect,
+        subStyle: 'viral', subColor: SUBTITLE_PRESETS.viral.color,
+        subSize: SUBTITLE_PRESETS.viral.sizePx, subBottom: SUBTITLE_PRESETS.viral.bottomPct,
+        keyframes: [...ed.keyframes.filter(k => k.source !== 'dynzoom'), ...dyn],
+        placements, broll: [...rippled.broll, ...plan].sort((a, b) => a.start - b.start),
+        audioFx: { ...ed.audioFx, enabled: true, normalize: true,
+          targetLoudnessDb: VIRAL_RECIPE.targetLoudnessDb, bgmDucking: VIRAL_RECIPE.bgmDucking } };
+      if (cutFxOn) next = applyCutFx(next);
+      commit(next);
+      seek(0);
+      setNormGainDb(normalizationGainDb(samples, VIRAL_RECIPE.targetLoudnessDb));
+      setNotice(cues.length
+        ? t('viralApplied', { sec: r.savedSec.toFixed(1), dur: fmt(keptTotal), n: plan.length })
+        : t('viralNeedCues'));
+    } catch { setNotice(t('analysisFailed')); }
+    setBusy('');
+  }
+  const activeBroll = ed.broll.find(b => playhead >= b.start && playhead <= b.end) || null;
+  const brollImageUrl = (b: BrollItem) => b.imageUrl
+    || (sceneById(b.assetId) ? sceneSvgDataUrl(sceneById(b.assetId)!) : '');
 
   /* ---- background removal ---- */
   const [bgStatus, setBgStatus] = useState('');
@@ -1193,6 +1396,22 @@ export default function App() {
         </div>
         <p className="muted">{t('cloudPrivacy')}</p>
       </div>}
+      <h3>{t('imgGenTitle')}</h3>
+      <p className="muted">{t('imgGenWarn')}</p>
+      <div className="row">
+        {imgGen.enabled
+          ? <button onClick={() => setImgGen({ ...imgGen, enabled: false })}>{t('imgGenDisable')}</button>
+          : <button onClick={() => { if (window.confirm(t('imgGenWarn'))) setImgGen({ ...imgGen, enabled: true }); }}>{t('imgGenEnable')}</button>}
+        {!imgGen.apiKey.trim() && <span className="badge warn">{t('imgGenPending')}</span>}
+      </div>
+      {imgGen.enabled && <div className="row">
+        <label>{t('imgEndpoint')}<input style={{ width: 380 }} value={imgGen.endpoint}
+          onChange={e => setImgGen({ ...imgGen, endpoint: e.target.value })} /></label>
+        <label>{t('model')}<input style={{ width: 160 }} value={imgGen.model}
+          onChange={e => setImgGen({ ...imgGen, model: e.target.value })} /></label>
+        <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={imgGen.apiKey}
+          onChange={e => setImgGen({ ...imgGen, apiKey: e.target.value })} /></label>
+      </div>}
       <h3>{t('storage')}</h3>
       <p className="muted">{t('storageBody')}</p>
       <button onClick={() => { localStorage.removeItem('ph-autosave'); localStorage.removeItem('ph-projects'); setProjects([]); setNotice(t('localDataCleared')); }}>{t('clearLocalData')}</button>
@@ -1423,6 +1642,28 @@ export default function App() {
             <h3>{t('mediaLibrary')}</h3>
             <label className="row">{t('importTalkingVideo')}<input type="file" accept="video/*" onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} /></label>
             {source && <p className="muted">{source.name}<br />{source.w}×{source.h} · {fmt(source.duration)}</p>}
+            <h4>{t('builtinScenes')}</h4>
+            <div className="grid" style={{ gridTemplateColumns: '1fr 1fr 1fr', margin: '8px 0' }}>
+              {SCENE_ASSETS.map(a => <div key={a.id} className="list-item" style={{ margin: 0 }}>
+                <img src={sceneSvgDataUrl(a, 240, 320)} alt={a.labelEn} style={{ width: '100%', borderRadius: 6 }} />
+                <b>{lang === 'zh-CN' ? a.labelZh : a.labelEn}</b>
+                <div className="row">
+                  <button onClick={() => insertScene(a.id, 'split')}>{t('sceneInsertSplit')}</button>
+                  <button onClick={() => insertScene(a.id, 'full')}>{t('sceneInsertFull')}</button>
+                </div></div>)}
+            </div>
+            {ed.broll.length > 0 && <><h4>{t('brollTitle')} ({ed.broll.length})</h4>
+            {ed.broll.map(b => <div key={b.id} className="list-item">
+              <b>{b.label}</b> <span className="badge">{b.source === 'ai' ? 'AI' : b.theme}</span>{' '}
+              <small>{fmt(b.start)} → {fmt(b.end)}</small>
+              <div className="row">
+                <button onClick={() => seek(b.start)}>▶</button>
+                <button onClick={() => patch({ broll: ed.broll.map(x => x.id === b.id
+                  ? { ...x, layout: x.layout === 'split' ? 'full' : x.layout === 'full' ? 'card' : 'split' } : x) })}>
+                  {b.layout === 'split' ? t('brollLayoutSplit') : b.layout === 'full' ? t('brollLayoutFull') : t('brollLayoutCard')}</button>
+                <button disabled={imgGenBusy === b.id} onClick={() => generateAiForBroll(b, false)}>{t('imgGenGenerate')}</button>
+                <button onClick={() => patch({ broll: ed.broll.filter(x => x.id !== b.id) })}>{t('delete')}</button>
+              </div></div>)}</>}
             <h4>{t('imagesBroll')}</h4>
             <input type="file" accept="image/*,video/*" multiple onChange={e => e.target.files && importMedia(e.target.files)} />
             <p className="muted">{t('heuristicNote')}</p>
@@ -1436,6 +1677,22 @@ export default function App() {
             <h3>{t('soundLibrary')}</h3>
             <input type="file" accept=".mp3,.wav,.aac,.m4a,audio/*" multiple onChange={e => e.target.files && importSounds(e.target.files)} />
             <p className="muted">{t('soundHeuristicNote')}</p>
+            <h4>{t('builtinBgm')}</h4>
+            {BGM_TRACKS.map(tr => <div key={tr.id} className="list-item">
+              <b>{lang === 'zh-CN' ? tr.labelZh : tr.labelEn}</b>{' '}
+              <span className="badge">{tr.mood} · {tr.bpm} BPM</span>
+              <div className="row">
+                <button onClick={() => { const snd = builtinBgmSound(tr.id);
+                  patch({ placements: [...ed.placements.filter(pl => pl.soundId !== snd.id),
+                    { id: uid(), soundId: snd.id, name: snd.name, start: 0, volume: VIRAL_RECIPE.bgmVolume, fadeIn: 1, fadeOut: 2 }] }); }}>
+                  {t('bgmUsePad')}</button>
+                <button onClick={() => addSoundToTimeline(builtinBgmSound(tr.id))}>{t('useAtPlayhead')}</button>
+              </div></div>)}
+            {SFX_DEFS.map(d => <div key={d.id} className="list-item">
+              <b>{lang === 'zh-CN' ? d.labelZh : d.labelEn}</b>
+              <div className="row">
+                <button onClick={() => addSoundToTimeline(builtinSfxSound(d.id))}>{t('useAtPlayhead')}</button>
+              </div></div>)}
             {sounds.map(s => <div key={s.id} className="list-item">
               <b>{s.favorite ? '⭐ ' : ''}{s.name}</b><br /><small>{s.format} · {fmt(s.duration)}{s.keywords ? ` · ${s.keywords}` : ''}</small>
               <audio src={s.url} controls style={{ width: '100%', height: 32 }} />
@@ -1479,7 +1736,17 @@ export default function App() {
               <label>{t('highlightWord')}<input value={ed.highlight} placeholder={t('highlightPlaceholder')} onChange={e => patch({ highlight: e.target.value })} /></label>
             </div>
             <div className="row">{([[t('tplBoldYellow'), '#ffe600', 36], [t('tplCleanWhite'), '#ffffff', 28], [t('tplNeonPink'), '#ff7ac0', 34]] as [string, string, number][]).map(([n, c, sz]) =>
-              <button key={n} onClick={() => patch({ subColor: c, subSize: sz })}>{n}</button>)}</div>
+              <button key={n} onClick={() => patch({ subColor: c, subSize: sz, subStyle: 'custom' })}>{n}</button>)}</div>
+            <div className="row">
+              <button className={ed.subStyle === 'viral' ? 'primary' : ''}
+                onClick={() => patch({ subStyle: 'viral', subColor: SUBTITLE_PRESETS.viral.color,
+                  subSize: SUBTITLE_PRESETS.viral.sizePx, subBottom: SUBTITLE_PRESETS.viral.bottomPct,
+                  cues: shortPhraseCues(ed.cues) })}>{t('subPresetViral')}</button>
+              <button className={ed.subStyle === 'emphasis' ? 'primary' : ''}
+                onClick={() => patch({ subStyle: 'emphasis', subColor: SUBTITLE_PRESETS.emphasis.color,
+                  subSize: SUBTITLE_PRESETS.emphasis.sizePx, subBottom: SUBTITLE_PRESETS.emphasis.bottomPct })}>{t('subPresetEmphasis')}</button>
+              <button onClick={() => patch({ cues: shortPhraseCues(ed.cues) })}>{t('subShortMode')}</button>
+            </div>
             <div className="row">
               <label style={{ flexDirection: 'row', alignItems: 'center' }}>
                 <input type="checkbox" checked={reviewOnly} onChange={e => setReviewOnly(e.target.checked)} />
@@ -1673,9 +1940,12 @@ export default function App() {
         </div>
 
         <div className="stage">
-          <div className="frame" style={{ width: frameW, height: frameH }}>
+          <div className="frame" style={{ width: frameW, height: frameH,
+            ...(ed.cardFrame ? { background: ed.cardColor, padding: '7% 6%', boxSizing: 'border-box' } : {}) }}>
             {source ? <>
-              <div style={{ width: '100%', height: '100%', transform: `scale(${transform.scale}) translate(${transform.x}px, ${transform.y}px)`, ...transitionStyle,
+              <div style={{ width: '100%', height: '100%', overflow: 'hidden',
+                borderRadius: ed.cardFrame ? 22 : 0, position: 'relative',
+                transform: `scale(${transform.scale}) translate(${transform.x}px, ${transform.y}px)`, ...transitionStyle,
                 filter: [filterCss(ed.filter), beautyCss(ed.beauty)].filter(Boolean).join(' ') || undefined,
                 opacity: fadeAlpha(ed.filter, playhead, total) }}>
                 <video ref={videoRef} className="main" src={source.url} onTimeUpdate={onTimeUpdate}
@@ -1714,7 +1984,27 @@ export default function App() {
               })}
               {(() => { const pip = media.find(m => m.id === pipId); return pip ? (pip.kind === 'image'
                 ? <img className="pip" src={pip.url} alt="" /> : <video className="pip" src={pip.url} autoPlay muted loop />) : null; })()}
-              {activeCue && <div className="subtitle" style={{ bottom: `${ed.subBottom}%`, fontSize: ed.subSize, color: ed.subColor }}>{renderActiveCue()}</div>}
+              {activeBroll && brollImageUrl(activeBroll) && (activeBroll.layout === 'full'
+                ? <img src={brollImageUrl(activeBroll)} alt={activeBroll.label}
+                    style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover' }} />
+                : activeBroll.layout === 'card'
+                ? <img src={brollImageUrl(activeBroll)} alt={activeBroll.label}
+                    style={{ position: 'absolute', left: '6%', right: '6%', top: '5%', height: '52%',
+                      width: '88%', objectFit: 'cover', borderRadius: 22,
+                      border: `10px solid ${ed.cardColor}`, boxSizing: 'border-box' }} />
+                : <img src={brollImageUrl(activeBroll)} alt={activeBroll.label}
+                    style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '40%',
+                      width: '100%', objectFit: 'cover', borderBottom: '3px solid rgba(255,255,255,.85)' }} />)}
+              {activeCue && (() => {
+                const preset = activeCue.style === 'emphasis' ? SUBTITLE_PRESETS.emphasis
+                  : (activeCue.style === 'viral' || ed.subStyle === 'viral') ? SUBTITLE_PRESETS.viral : null;
+                return <div className="subtitle" style={preset
+                  ? { bottom: `${preset.bottomPct}%`, fontSize: preset.sizePx, color: preset.color,
+                      fontFamily: preset.fontFamily, fontWeight: preset.fontWeight,
+                      WebkitTextStroke: `${preset.strokeWidth}px ${preset.stroke}`,
+                      paintOrder: 'stroke fill', textShadow: '0 3px 8px rgba(0,0,0,.8)' } as React.CSSProperties
+                  : { bottom: `${ed.subBottom}%`, fontSize: ed.subSize, color: ed.subColor }}>{renderActiveCue()}</div>;
+              })()}
             </> : <div style={{ padding: 30, textAlign: 'center' }} className="muted">
               <p style={{ fontSize: 40 }}>🎬</p><p>{t('importToBegin')}<br />{t('shareProject')}</p>
               <input type="file" accept="video/*" onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} /></div>}
@@ -1739,6 +2029,44 @@ export default function App() {
           <div className="tabs">{([['Quick', t('tabQuick')], ['Silence', t('tabSilence')], ['Effects', t('tabEffects')], ['Audio', t('tabAudio')], ['Keyframes', t('tabKeyframes')], ['Clip', t('tabClip')], ['Export', t('tabExport')]] as [string, string][]).map(([id, label]) =>
             <button key={id} className={rightTab === id ? 'on' : ''} onClick={() => setRightTab(id)}>{label}</button>)}</div>
           {rightTab === 'Quick' && <div>
+            <h3>{t('viralTitle')}</h3>
+            <p className="muted">{t('viralBody')}</p>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={cutFxOn} onChange={e => setCutFxOn(e.target.checked)} />
+              {t('viralCutFx')}</label>
+            <div className="row">
+              <button className="qikou-primary" onClick={applyViralRecipe} disabled={!source}>{t('viralApply')}</button>
+              <button onClick={() => { commit(applyCutFx()); setNotice(t('viralCutFxDone', { n: Math.max(0, ed.clips.length - 1) })); }}
+                disabled={ed.clips.length < 2}>{t('viralCutFxApply')}</button>
+            </div>
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={ed.cardFrame}
+                onChange={e => patch({ cardFrame: e.target.checked })} />
+              {t('cardFrameOn')}
+              <input type="color" value={ed.cardColor} title={t('cardColor')}
+                onChange={e => patchQuiet({ cardColor: e.target.value })} /></label>
+            <h4>{t('brollTitle')}</h4>
+            <p className="muted">{t('brollPlanNote')}</p>
+            <div className="row">
+              <button onClick={makeBrollPlan} disabled={!ed.cues.length}>{t('brollPlan')}</button>
+              {brollPlan.length > 0 && <button className="primary" onClick={() => applyBrollPlan()}>{t('brollApplyAll')} ({brollPlan.length})</button>}
+            </div>
+            {brollPlan.map(b => <div key={b.id} className="list-item">
+              <b>{b.label}</b> <span className="badge">{b.theme}</span>{' '}
+              <small>{fmt(b.start)} → {fmt(b.end)} · {b.layout === 'split' ? t('brollLayoutSplit') : t('brollLayoutFull')}</small>
+              <br /><small className="muted">{b.lineText}</small>
+              <div className="row">
+                <button onClick={() => seek(b.start)}>▶</button>
+                <button onClick={() => setBrollPlan(prev => prev.map(x => x.id === b.id
+                  ? { ...x, layout: x.layout === 'split' ? 'full' : x.layout === 'full' ? 'card' : 'split' } : x))}>
+                  {b.layout === 'split' ? t('brollLayoutSplit') : b.layout === 'full' ? t('brollLayoutFull') : t('brollLayoutCard')}</button>
+                <button onClick={() => applyBrollPlan([b])}>{t('sceneInsertSplit')}</button>
+                <button disabled={imgGenBusy === b.id} onClick={() => generateAiForBroll(b, true)}>{t('imgGenGenerate')}</button>
+                <button onClick={() => setBrollPlan(prev => prev.filter(x => x.id !== b.id))}>{t('delete')}</button>
+              </div>
+              {b.imageUrl && <img src={b.imageUrl} alt="" style={{ width: '100%', borderRadius: 6 }} />}
+            </div>)}
+            {!imgGen.enabled && <p className="muted">{t('imgGenPending')}</p>}
             <h3>{t('quickEdit')}</h3>
             <p className="muted">{t('quickBody')}</p>
             <h4>{t('quickStep1')}</h4>
@@ -2043,6 +2371,12 @@ export default function App() {
             onClick={() => seek(p.start)}>🔊 {p.name.slice(0, 14)}</div>)}
           <div className="playhead" style={{ left: playhead * pxPerSec }} />
         </div>
+        {ed.broll.length > 0 && <div className="track" style={{ height: 30, width: Math.max(600, total * pxPerSec) }}>
+          {ed.broll.map(b => <div key={b.id} className="clip"
+            style={{ left: b.start * pxPerSec, width: Math.max(24, (b.end - b.start) * pxPerSec), height: 20, top: 5, background: '#14402a', borderColor: '#2a8a5a' }}
+            onClick={() => seek(b.start)}>🎞 {b.label}</div>)}
+          <div className="playhead" style={{ left: playhead * pxPerSec }} />
+        </div>}
         {ed.stickers.length > 0 && <div className="track" style={{ height: 30, width: Math.max(600, total * pxPerSec) }}>
           {ed.stickers.map(st => <div key={st.id} className="clip"
             style={{ left: st.start * pxPerSec, width: Math.max(24, (st.end - st.start) * pxPerSec), height: 20, top: 5, background: '#3a2a5a', borderColor: '#b18cff' }}

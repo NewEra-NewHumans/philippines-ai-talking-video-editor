@@ -4,7 +4,7 @@
 Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，
 **全部本地运行，不上传云端**。
 
-![version](https://img.shields.io/badge/version-0.5.3-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
+![version](https://img.shields.io/badge/version-0.6.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
 
 ## 🔒 本地优先，隐私第一
 
@@ -15,6 +15,16 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 - MediaPipe 抠像/人脸模型与 FFmpeg 均已打包在软件内，不走 CDN
 
 ## ✨ 功能
+
+- **🔥 爆款口播一键配方（v0.6）**：按目标成片参数一键套用——强力气口（最小停顿
+  0.4 秒）+ 120% 构图 + 动态缩放 + 黄字黑边短句字幕（2–4 词/段）+ 白衬线
+  金句字幕 + 响度 -16 + 内置 BGM 垫底 + 情景 B-roll 分屏/全屏，全部可调可撤销
+- **语义 B-roll 配图（v0.6）**：本地 Tagalog/英语主题词表按台词语义自动计划
+  情景插入点（约每 13 秒一处，分屏/全屏交替），逐个确认/改/删；内置 14 张
+  程序生成情景素材（示意插画，非 AI 照片）与 6 首程序合成 BGM（无版权）
+- **AI 生图接入（v0.6，默认关）**：可填自己的 OpenAI 兼容生图 API（密钥只存
+  本机，开启有上传警告）；无密钥时明确标注「待接入」并用内置素材替代，
+  绝不假装已生成
 
 - **批量剪辑**：大量口播视频拖入队列，统一配方（气口/字幕/画幅/命名）顺序自动处理，
   暂停/重试/失败不中断，结果报告 CSV+JSON，单条可载入编辑器精修

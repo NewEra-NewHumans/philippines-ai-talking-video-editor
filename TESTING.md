@@ -193,3 +193,47 @@ Diagnosis on her 3 benchmark videos (finished, BGM, tightly edited):
   base), intensity slider + off switch; preview and WebM export share
   the same keyframe interpolation.
 - `npm test` 107/107 (9 new regression tests); `npm run build` passed.
+
+---
+
+# v0.6.0 — P0+P1+P2 viral recipe / built-in assets / semantic B-roll + AI image layer
+
+Goal: reach Maria's reference edited film look (265s→229s, yellow short
+subtitles, ~17 B-roll switches, loudness/BGM, ~120% framing).
+
+- P0 「爆款口播」one-click recipe (Quick tab, one undo step): strong 气口,
+  120% base framing + dynamic zoom, yellow/black-outline 2–4-word short
+  subtitles at ~70% height + white serif emphasis sentences, loudness
+  target -16 (reference measured -26.6 LUFS; -16 is platform guidance,
+  RMS-dBFS approximation), built-in BGM pad with ducking, split/full/card
+  B-roll layouts (preview + WebM export consistent, placements audio mixed
+  into export), rounded-card frame layout, cut-point transition+SFX
+  suggestions (toggleable).
+- P1 built-in assets, all procedural in `src/lib/viral.ts` (no copyrighted
+  material, honestly labeled): 6 synthesized BGM loops (piano/pad/pluck),
+  3 SFX (whoosh/pop/chime), 14 scene illustrations (SVG gradient + emoji,
+  示意素材 not AI photos). Keyword/semantic semi-auto B-roll from cues.
+- P2 semantic planning: expanded Tagalog/English theme lexicon + synonyms,
+  local deterministic scoring, gap-controlled plan (~1 per 13.5s cap,
+  8s min gap, 3–5s inserts, split/full alternating), per-spot edit/delete/
+  layout-cycle, English image prompt per spot. AI image layer:
+  OpenAI-compatible /images/generations, user key in localStorage, default
+  OFF with upload warning (same privacy treatment as cloud ASR); no key =
+  待接入 + built-in fallback, never faked. Generated image joins media
+  library and the insertion point. Imported-project remote image URLs are
+  stripped (no phone-home), built-in assetId survives.
+
+Acceptance on Maria's original video (265.0s, small-model transcript
+tl 0.989, 537 words — same as reference analysis), real pipeline code:
+- Recipe parameters measured, not guessed: 0.4s/0.08s/75% over-cuts to
+  199.9s; shipped recipe 0.4s/0.15s/65% → kept 226.3s (reference 228.8s),
+  saved 38.7s, 96 cuts, threshold -33.5dB; kept-audio silence check
+  (-40dB, ≥0.5s) = 1 segment / 1.1s (reference: 1 segment / 0.6s).
+- Subtitles: 100 cues → 257 short cues (256 viral ≤4 words, 1 emphasis).
+- Semantic B-roll plan: 14 inserts (reference 17 switches incl. card
+  segments), themes phone×3 love×4 work×2 night×2 home/nature/church×1,
+  split/full alternating.
+- Image API: mock-tested request construction, b64/url parsing, HTTP and
+  provider error handling, off/no-key/non-https refusal. No real key —
+  live generation NOT tested （待接入 until Maria configures her API).
+- `npm test` 117/117 (10 new viral tests); `npm run build` passed.

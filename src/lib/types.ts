@@ -2,7 +2,17 @@ export type Aspect = '9:16' | '16:9' | '1:1';
 export interface Clip { id: string; name: string; in: number; out: number; transition: string; transitionDur: number; }
 export interface WordTiming { word: string; start: number; end: number; probability?: number; }
 /** Cue times are SOURCE times. words/lowConfidence are set for ASR-generated cues. */
-export interface Cue { id: string; start: number; end: number; text: string; words?: WordTiming[]; lowConfidence?: boolean; }
+export interface Cue { id: string; start: number; end: number; text: string; words?: WordTiming[]; lowConfidence?: boolean; style?: 'viral' | 'emphasis' | 'normal'; }
+/** B-roll insertion on the timeline (split = 上情景下人物, full = 全屏, card = 圆角卡片画框). */
+export interface BrollItem {
+  id: string; start: number; end: number;
+  layout: 'split' | 'full' | 'card';
+  assetId: string; theme: string; label: string;
+  imageUrl: string;           // '' = render built-in scene asset by assetId
+  prompt: string;             // English AI image prompt for this point
+  lineText: string;           // subtitle line that triggered it
+  source: 'builtin' | 'user' | 'ai';
+}
 export interface Keyframe { id: string; time: number; scale: number; x: number; y: number; source?: string; }
 export interface StickerItem { id: string; defId: string; glyph: string; imageUrl: string; start: number; end: number; x: number; y: number; scale: number; rotation: number; animation: 'none' | 'pop' | 'fade' | 'slide-up' | 'bounce'; }
 export interface SoundItem { id: string; name: string; url: string; duration: number; format: string; category: string; keywords: string; favorite: boolean; }

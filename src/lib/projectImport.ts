@@ -5,7 +5,7 @@
  * imported project cannot phone home (tracking pixel / SSRF in browser mode);
  * only blob:/data: images created in this session survive.
  */
-import type { Aspect, Clip, Cue, Keyframe, SoundPlacement, StickerItem } from './types';
+import type { Aspect, BrollItem, Clip, Cue, Keyframe, SoundPlacement, StickerItem } from './types';
 import { uid } from './types';
 
 const MAX_ITEMS = 5000;
@@ -19,7 +19,9 @@ const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'obj
 
 export interface SanitizedEditable {
   clips: Clip[]; cues: Cue[]; keyframes: Keyframe[]; placements: SoundPlacement[];
-  stickers: StickerItem[]; aspect: Aspect; subSize: number; subColor: string;
+  stickers: StickerItem[]; broll: BrollItem[]; subStyle: 'viral' | 'emphasis' | 'custom';
+  cardFrame: boolean; cardColor: string;
+  aspect: Aspect; subSize: number; subColor: string;
   subBottom: number; highlight: string; cuesTimeline: boolean;
   filter: Record<string, unknown>; beauty: Record<string, unknown>;
   audioFx: Record<string, unknown>; background: Record<string, unknown>;
@@ -57,6 +59,7 @@ export function sanitizeEditable(raw: unknown): SanitizedEditable {
     start: num(c.start, 0, 0, 86400), end: num(c.end, 0, 0, 86400),
     text: str(c.text, 2000),
     lowConfidence: c.lowConfidence === true,
+    style: (['viral', 'emphasis', 'normal'].includes(c.style) ? c.style : undefined) as Cue['style'],
     words: Array.isArray(c.words) ? c.words.slice(0, 200).filter(isObj).map(w => ({
       word: str(w.word, 100), start: num(w.start, 0, 0, 86400), end: num(w.end, 0, 0, 86400),
       probability: typeof w.probability === 'number' ? num(w.probability, 0, 0, 1) : undefined,
@@ -85,10 +88,27 @@ export function sanitizeEditable(raw: unknown): SanitizedEditable {
         ? s.animation : 'none') as StickerItem['animation'],
     };
   });
+  const broll: BrollItem[] = arr(r.broll).filter(isObj).map(b => {
+    const url = typeof b.imageUrl === 'string' ? b.imageUrl : '';
+    return {
+      id: str(b.id, 64) || uid(),
+      start: num(b.start, 0, 0, 86400), end: num(b.end, 0, 0, 86400),
+      layout: (['split', 'full', 'card'].includes(b.layout) ? b.layout : 'split') as BrollItem['layout'],
+      assetId: str(b.assetId, 64), theme: str(b.theme, 40), label: str(b.label, 120),
+      // Strip remote URLs from imported projects (no phone-home); built-in
+      // scene assets render from assetId, generated images are data: URLs.
+      imageUrl: url.startsWith('blob:') || url.startsWith('data:image/') ? url.slice(0, 4_000_000) : '',
+      prompt: str(b.prompt, 1000), lineText: str(b.lineText, 500),
+      source: (['builtin', 'user', 'ai'].includes(b.source) ? b.source : 'builtin') as BrollItem['source'],
+    };
+  });
   const background = scalars(r.background);
   background.bgImageUrl = ''; // object URLs don't survive import anyway
   return {
-    clips, cues, keyframes, placements, stickers,
+    clips, cues, keyframes, placements, stickers, broll,
+    subStyle: (['viral', 'emphasis', 'custom'].includes(r.subStyle) ? r.subStyle : 'custom') as 'viral' | 'emphasis' | 'custom',
+    cardFrame: r.cardFrame === true,
+    cardColor: typeof r.cardColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(r.cardColor) ? r.cardColor : '#f6c9d4',
     aspect: (['9:16', '16:9', '1:1'].includes(r.aspect) ? r.aspect : '9:16') as Aspect,
     subSize: Math.round(num(r.subSize, 30, 10, 80)),
     subColor: typeof r.subColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(r.subColor) ? r.subColor : '#ffffff',
