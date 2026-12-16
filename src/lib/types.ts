@@ -15,8 +15,17 @@ export interface BrollItem {
 }
 export interface Keyframe { id: string; time: number; scale: number; x: number; y: number; source?: string; }
 export interface StickerItem { id: string; defId: string; glyph: string; imageUrl: string; start: number; end: number; x: number; y: number; scale: number; rotation: number; animation: 'none' | 'pop' | 'fade' | 'slide-up' | 'bounce'; }
-export interface SoundItem { id: string; name: string; url: string; duration: number; format: string; category: string; keywords: string; favorite: boolean; }
-export interface SoundPlacement { id: string; soundId: string; name: string; start: number; volume: number; fadeIn: number; fadeOut: number; }
+export interface SoundItem { id: string; name: string; url: string; duration: number; format: string; category: string; keywords: string; favorite: boolean; source?: 'builtin' | 'user'; mood?: string; }
+export interface SoundPlacement { id: string; soundId: string; name: string; start: number; volume: number; fadeIn: number; fadeOut: number; loop?: boolean; duck?: boolean; }
+/** On-screen title （标题花字）: style template + text, timeline times. */
+export interface TitleItem {
+  id: string; text: string; styleId: string;
+  start: number; end: number;      // timeline seconds
+  yPct: number;                    // vertical center, % of frame height
+  scale: number;                   // size multiplier 0.5–1.6
+  source: 'generated' | 'library' | 'manual';
+  titleType?: string;
+}
 export interface MediaItem { id: string; name: string; url: string; kind: 'image' | 'video'; category: string; keywords: string; }
 export interface ProjectMeta { id: string; name: string; createdAt: number; updatedAt: number; thumbnail: string; duration: number; }
 export const uid = () => Math.random().toString(36).slice(2, 10);

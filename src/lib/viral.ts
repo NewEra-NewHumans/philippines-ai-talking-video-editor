@@ -149,14 +149,23 @@ export interface BgmTrack {
   id: string; labelZh: string; labelEn: string; mood: string;
   bpm: number; rootHz: number; progression: number[]; // semitone offsets of chord roots
   wave: 'piano' | 'pad' | 'pluck';
+  minor?: boolean; // minor triad voicing (solemn/night moods)
 }
 export const BGM_TRACKS: BgmTrack[] = [
   { id: 'bgm-piano-calm', labelZh: '钢琴·宁静祷告', labelEn: 'Piano · Calm Prayer', mood: 'prayer', bpm: 66, rootHz: 261.63, progression: [0, -4, 5, -2], wave: 'piano' },
   { id: 'bgm-pad-warm', labelZh: '氛围·温暖垫底', labelEn: 'Pad · Warm Underscore', mood: 'warm', bpm: 60, rootHz: 220, progression: [0, 5, -4, 7], wave: 'pad' },
   { id: 'bgm-inspire', labelZh: '励志·晨光', labelEn: 'Inspiring · Morning Light', mood: 'inspire', bpm: 84, rootHz: 293.66, progression: [0, 7, -3, 5], wave: 'pluck' },
   { id: 'bgm-hope', labelZh: '希望·缓缓上升', labelEn: 'Hope · Slow Rise', mood: 'hope', bpm: 72, rootHz: 246.94, progression: [0, -2, 3, 7], wave: 'piano' },
-  { id: 'bgm-night', labelZh: '夜晚·安睡', labelEn: 'Night · Rest', mood: 'night', bpm: 54, rootHz: 196, progression: [0, -4, -2, 5], wave: 'pad' },
+  { id: 'bgm-night', labelZh: '夜晚·安睡', labelEn: 'Night · Rest', mood: 'night', bpm: 54, rootHz: 196, progression: [0, -4, -2, 5], wave: 'pad', minor: true },
   { id: 'bgm-joy', labelZh: '喜乐·轻快', labelEn: 'Joy · Light & Bright', mood: 'joy', bpm: 96, rootHz: 329.63, progression: [0, 5, 7, 5], wave: 'pluck' },
+  { id: 'bgm-calm-river', labelZh: '宁静·溪流', labelEn: 'Calm · Quiet River', mood: 'calm', bpm: 58, rootHz: 233.08, progression: [0, 5, 7, -4], wave: 'piano' },
+  { id: 'bgm-calm-breath', labelZh: '宁静·呼吸', labelEn: 'Calm · Slow Breath', mood: 'calm', bpm: 52, rootHz: 174.61, progression: [0, -2, 5, 7], wave: 'pad' },
+  { id: 'bgm-solemn-organ', labelZh: '庄重·圣殿', labelEn: 'Solemn · Sanctuary', mood: 'solemn', bpm: 56, rootHz: 196, progression: [0, -4, 3, -2], wave: 'pad', minor: true },
+  { id: 'bgm-solemn-piano', labelZh: '庄重·沉思钢琴', labelEn: 'Solemn · Reflective Piano', mood: 'solemn', bpm: 62, rootHz: 220, progression: [0, 3, -4, 5], wave: 'piano', minor: true },
+  { id: 'bgm-warm-home', labelZh: '温暖·回家', labelEn: 'Warm · Coming Home', mood: 'warm', bpm: 70, rootHz: 261.63, progression: [0, 7, 5, -2], wave: 'piano' },
+  { id: 'bgm-inspire-rise', labelZh: '励志·攀登', labelEn: 'Inspiring · The Climb', mood: 'inspire', bpm: 92, rootHz: 311.13, progression: [0, 5, 7, 12], wave: 'pluck' },
+  { id: 'bgm-joy-morning', labelZh: '喜乐·清晨敬拜', labelEn: 'Joy · Morning Worship', mood: 'joy', bpm: 100, rootHz: 349.23, progression: [0, 7, 5, 7], wave: 'piano' },
+  { id: 'bgm-prayer-night', labelZh: '祷告·夜祷', labelEn: 'Prayer · Night Watch', mood: 'prayer', bpm: 50, rootHz: 185, progression: [0, -4, -2, 3], wave: 'pad', minor: true },
 ];
 export const SFX_DEFS = [
   { id: 'sfx-whoosh', labelZh: '转场呼啸', labelEn: 'Whoosh transition' },
@@ -170,7 +179,7 @@ export function renderBgmSamples(track: BgmTrack, seconds: number, sampleRate = 
   const n = Math.floor(seconds * sampleRate);
   const out = new Float32Array(n);
   const barSec = 60 / track.bpm * 4; // one chord per bar
-  const chord = [0, 4, 7, 12];       // major triad + octave
+  const chord = track.minor ? [0, 3, 7, 12] : [0, 4, 7, 12]; // triad + octave
   for (let i = 0; i < n; i++) {
     const t = i / sampleRate;
     const bar = Math.floor(t / barSec);

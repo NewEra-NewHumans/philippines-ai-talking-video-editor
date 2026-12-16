@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Aspect, BrollItem, Clip, Cue, Keyframe, MediaItem, ProjectMeta, SoundItem, SoundPlacement, StickerItem } from './lib/types';
+import type { Aspect, BrollItem, Clip, Cue, Keyframe, MediaItem, ProjectMeta, SoundItem, SoundPlacement, StickerItem, TitleItem } from './lib/types';
 import { uid, fmt } from './lib/types';
 import { detectSilence, waveformPeaks, PRESETS, type Segment, type SilenceParams } from './lib/silence';
 import { parseSrt, cuesToSrt } from './lib/srt';
@@ -53,13 +53,17 @@ import {
   planBroll, suggestCutTransitions, defaultImageGenSettings, generateImage,
   type ImageGenSettings,
 } from './lib/viral';
+import { BGM_MOODS, validateBgmFile, saveUserBgm, listUserBgm, deleteUserBgm, updateUserBgm, makeBgmPlacement, bgmGainAt, type UserBgmMeta } from './lib/bgm';
+import { analyzeSpeech, analyzeTone, recommendQikou, applyAdaptive, type SpeechAnalysis, type ToneAnalysis, type QikouRecommendation } from './lib/adaptive';
+import { auditCues, fixCues, speechOnsets, estimateOffset, applyOffset, type AuditResult } from './lib/align';
+import { TITLE_TYPES, TITLE_STYLES, TITLE_LIBRARY, searchTitles, generateTitlesFromText, splitTitleLines, titleTokens, drawTitle, type TitleCandidate } from './lib/titles';
 
 const TRANSITIONS = ['None','Fade','Flash','Zoom','Push','Blur','Spin','Glitch','Wipe','Slide','Cinematic'];
 const SOUND_CATS = ['Funny','Comedy','Surprise','Pop','Whoosh','Transition','Dramatic','Applause','Emotional','Cinematic','Background Music','Notification','Impact','Click','Uncategorized'];
 interface Editable {
   clips: Clip[]; cues: Cue[]; keyframes: Keyframe[]; placements: SoundPlacement[];
   aspect: Aspect; subSize: number; subColor: string; subBottom: number; highlight: string;
-  stickers: StickerItem[]; broll: BrollItem[];
+  stickers: StickerItem[]; broll: BrollItem[]; titles: TitleItem[];
   subStyle: 'viral' | 'emphasis' | 'custom'; cardFrame: boolean; cardColor: string;
   filter: FilterSettings; beauty: BeautySettings;
   audioFx: AudioFxSettings; background: BackgroundSettings; qikou: QikouSettings;
@@ -67,7 +71,7 @@ interface Editable {
 }
 const blankEditable = (): Editable => ({
   clips: [], cues: [], keyframes: [], placements: [], aspect: '9:16', subSize: 30,
-  subColor: '#ffffff', subBottom: 12, highlight: '', stickers: [], broll: [],
+  subColor: '#ffffff', subBottom: 12, highlight: '', stickers: [], broll: [], titles: [],
   subStyle: 'custom', cardFrame: false, cardColor: '#f6c9d4',
   filter: defaultFilter(), beauty: defaultBeauty(), audioFx: defaultAudioFx(),
   background: defaultBackground(),
@@ -111,6 +115,17 @@ export default function App() {
   const [skipRemoved, setSkipRemoved] = useState(true);
   const [dynZoom, setDynZoom] = useState({ enabled: true, intensity: 1 }); // AI快剪默认开启动态缩放
   const [brollPlan, setBrollPlan] = useState<BrollItem[]>([]);
+  // v0.7: BGM library / adaptive pause / alignment / titles
+  const [bgmMood, setBgmMood] = useState('all');
+  const [userBgm, setUserBgm] = useState<{ meta: UserBgmMeta; url: string }[]>([]);
+  const [auditionId, setAuditionId] = useState('');
+  const auditionRef = useRef<HTMLAudioElement | null>(null);
+  const [adaptive, setAdaptive] = useState<{ speech: SpeechAnalysis; tone: ToneAnalysis; rec: QikouRecommendation } | null>(null);
+  const [alignAudit, setAlignAudit] = useState<(AuditResult & { offsetSec: number; confidence: number }) | null>(null);
+  const [titleCands, setTitleCands] = useState<TitleCandidate[]>([]);
+  const [titleQuery, setTitleQuery] = useState('');
+  const [titleCat, setTitleCat] = useState('all');
+  const [titleStyleId, setTitleStyleId] = useState(TITLE_STYLES[0]?.id || '');
   const [cutFxOn, setCutFxOn] = useState(true);
   const [imgGen, setImgGen] = useState<ImageGenSettings>(() => {
     try { return { ...defaultImageGenSettings(), ...JSON.parse(localStorage.getItem('ph-imggen-settings') || '{}') }; }
@@ -189,6 +204,15 @@ export default function App() {
   function redo() { const nxt = redoRef.current.pop(); if (!nxt) return; undoRef.current.push(JSON.parse(JSON.stringify(ed))); setEd(nxt); setHistTick(t => t + 1); }
 
   useEffect(() => { localStorage.setItem('ph-asr-settings', JSON.stringify(asr)); }, [asr]);
+  useEffect(() => { // v0.7: restore custom BGM library (IndexedDB, local only)
+    listUserBgm().then(list => {
+      setUserBgm(list);
+      setSounds(prev => [...prev.filter(x => x.source !== 'user'),
+        ...list.map(({ meta, url }) => ({ id: meta.id, name: meta.name, url, duration: meta.duration,
+          format: meta.format, category: meta.category, keywords: meta.keywords,
+          favorite: meta.favorite, source: 'user' as const, mood: meta.category }))]);
+    }).catch(() => { /* library unavailable: built-in still works */ });
+  }, []);
   useEffect(() => {
     localStorage.setItem('ph-local-only', JSON.stringify(localOnly));
     desktop?.localSettingsSet?.({ ...localOnly, cloudEndpoint: asr.cloudEndpoint });
@@ -396,6 +420,7 @@ export default function App() {
       stickers: rippleRemapItems(ed.stickers.map(st => ({ ...st, start: toSource(st.start), end: toSource(st.end) })), kept),
       keyframes: ed.keyframes.map(k => ({ ...k, time: rippleMapTime(toSource(k.time), kept) })),
       broll: rippleRemapItems(ed.broll.map(b => ({ ...b, start: toSource(b.start), end: toSource(b.end) })), kept),
+      titles: rippleRemapItems(ed.titles.map(ti => ({ ...ti, start: toSource(ti.start), end: toSource(ti.end) })), kept),
     };
   }
   function applySilenceCuts() {
@@ -571,6 +596,115 @@ export default function App() {
     setNotice(t('soundPlaced', { name: s.name, time: fmt(playhead) }));
   }
 
+
+  /* ---- v0.7 BGM library ---- */
+  function audition(url: string, id: string) {
+    if (auditionId === id) { auditionRef.current?.pause(); setAuditionId(''); return; }
+    auditionRef.current?.pause();
+    const a = new Audio(url); a.volume = 0.8; a.loop = true;
+    a.play().catch(() => {}); auditionRef.current = a; setAuditionId(id);
+  }
+  async function uploadUserBgm(files: FileList) {
+    for (const f of Array.from(files)) {
+      const v = validateBgmFile(f.name, f.size);
+      if (!v.ok) { setNotice(t('bgmSaveFailed', { msg: v.reason || f.name })); continue; }
+      const url = URL.createObjectURL(f); const a = new Audio(url);
+      const dur = await new Promise<number>(res => { a.onloadedmetadata = () => res(a.duration || 0); a.onerror = () => res(0); });
+      try {
+        const meta = await saveUserBgm(f, { name: f.name.replace(/\.[^.]+$/, ''), duration: dur,
+          format: (f.name.split('.').pop() || '').toUpperCase(), category: 'warm', keywords: '', favorite: false });
+        const item: SoundItem = { id: meta.id, name: meta.name, url, duration: dur, format: meta.format,
+          category: meta.category, keywords: '', favorite: false, source: 'user', mood: meta.category };
+        setUserBgm(prev => [...prev, { meta, url }]);
+        setSounds(prev => [...prev, item]);
+        setNotice(t('bgmSaved', { name: meta.name }));
+      } catch (e: any) { setNotice(t('bgmSaveFailed', { msg: String(e?.message || e).slice(0, 120) })); }
+    }
+  }
+  function useBgmPad(snd: SoundItem) {
+    const pl = makeBgmPlacement(snd.id, snd.name, { volume: VIRAL_RECIPE.bgmVolume, fadeIn: 1, fadeOut: 2, duck: true });
+    patch({ placements: [...ed.placements.filter(x => !(x.loop && x.start === 0)), pl] });
+    setNotice(t('soundPlaced', { name: snd.name, time: fmt(0) }));
+  }
+  async function removeUserBgm(id: string) {
+    await deleteUserBgm(id).catch(() => {});
+    setUserBgm(prev => prev.filter(x => x.meta.id !== id));
+    setSounds(prev => prev.filter(x => x.id !== id));
+  }
+  function patchUserBgm(id: string, p: Partial<UserBgmMeta>) {
+    updateUserBgm(id, p).catch(() => {});
+    setUserBgm(prev => prev.map(x => x.meta.id === id ? { ...x, meta: { ...x.meta, ...p } } : x));
+    setSounds(prev => prev.map(x => x.id === id
+      ? { ...x, category: p.category ?? x.category, mood: p.category ?? x.mood,
+          keywords: p.keywords ?? x.keywords, favorite: p.favorite ?? x.favorite } : x));
+  }
+
+  /* ---- v0.7 adaptive pause ---- */
+  async function runAdaptive() {
+    if (!fileRef.current) { setNotice(t('importVideoFirst')); return; }
+    setBusy(t('qikouAnalyzing'));
+    try {
+      const { samples, sampleRate } = await decodeAudio(fileRef.current);
+      const words = transcript?.words?.length ? transcript.words
+        : ed.cues.flatMap(c => c.words || []);
+      const speech = analyzeSpeech(words);
+      const tone = analyzeTone(samples, sampleRate, words);
+      const rec = recommendQikou(speech, tone);
+      setAdaptive({ speech, tone, rec });
+      if (!words.length) setNotice(t('adaptiveNeedWords'));
+    } catch { setNotice(t('analysisFailed')); }
+    setBusy('');
+  }
+  function applyAdaptiveRec() {
+    if (!adaptive) return;
+    setQikou(applyAdaptive(ed.qikou, adaptive.rec));
+    setNotice(t('adaptiveApplied'));
+  }
+
+  /* ---- v0.7 subtitle alignment ---- */
+  async function runAlignAudit() {
+    if (!ed.cues.length) { setNotice(t('alignNoCues')); return; }
+    const audit = auditCues(ed.cues, total || undefined);
+    let offsetSec = 0, confidence = 0;
+    if (fileRef.current && !ed.cuesTimeline) {
+      try {
+        const { samples, sampleRate } = await decodeAudio(fileRef.current);
+        const est = estimateOffset(ed.cues, speechOnsets(samples, sampleRate));
+        offsetSec = est.offsetSec; confidence = est.confidence;
+      } catch { /* audit still shown */ }
+    }
+    setAlignAudit({ ...audit, offsetSec, confidence });
+  }
+  function fixAlign() {
+    if (!ed.cues.length) { setNotice(t('alignNoCues')); return; }
+    const fixed = fixCues(ed.cues, { totalSec: total || undefined });
+    patch({ cues: fixed });
+    setAlignAudit({ ...auditCues(fixed, total || undefined), offsetSec: 0, confidence: 0 });
+    setNotice(t('alignFixed', { n: fixed.length }));
+  }
+  function applyAlignOffset() {
+    if (!alignAudit || Math.abs(alignAudit.offsetSec) < 0.05) return;
+    patch({ cues: applyOffset(ed.cues, alignAudit.offsetSec) });
+    setNotice(t('alignOffsetDone', { sec: alignAudit.offsetSec.toFixed(2) }));
+    setAlignAudit({ ...alignAudit, offsetSec: 0 });
+  }
+
+  /* ---- v0.7 titles ---- */
+  function genTitles() {
+    const text = transcript?.text || ed.cues.map(c => c.text).join(' ');
+    if (!text.trim()) { setNotice(t('titleGenNeed')); return; }
+    setTitleCands(generateTitlesFromText(text, { max: 12 }));
+  }
+  function placeTitle(text: string, source: TitleItem['source'], titleType?: string) {
+    const start = Math.min(playhead, Math.max(0, total - 3));
+    const item: TitleItem = { id: uid(), text, styleId: titleStyleId,
+      start, end: Math.min(total || start + 4, start + 4), yPct: 16, scale: 1, source, titleType };
+    patch({ titles: [...ed.titles, item].sort((a, b) => a.start - b.start) });
+    setNotice(t('titleAdded'));
+  }
+  const titleStyleOf = (id: string) => TITLE_STYLES.find(x => x.id === id) || TITLE_STYLES[0];
+  const activeTitle = ed.titles.find(ti => playhead >= ti.start && playhead <= ti.end) || null;
+
   // keyframe interpolation
   const transform = useMemo(() => {
     const kfs = [...ed.keyframes].sort((a, b) => a.time - b.time);
@@ -620,6 +754,11 @@ export default function App() {
 
   async function exportWebM() {
     const v = videoRef.current; if (!v || !ed.clips.length) return;
+    if (ed.cues.length) { // v0.7 pre-export alignment check
+      const a = auditCues(ed.cues, total || undefined);
+      if (a.overlaps || a.crowded) setNotice(t('alignExportWarn',
+        { ov: a.overlaps, cr: a.crowded, off: (alignAudit?.offsetSec ?? 0).toFixed(2) }));
+    }
     cancelExportRef.current = false; setExporting(true); setExportPct(0); setExportUrl('');
     const size = ed.aspect === '9:16' ? [720, 1280] : ed.aspect === '1:1' ? [1080, 1080] : [1280, 720];
     const cv = document.createElement('canvas'); cv.width = size[0]; cv.height = size[1];
@@ -649,10 +788,18 @@ export default function App() {
           const snd = sounds.find(x => x.id === pl.soundId);
           if (!snd) continue;
           const a = new Audio(snd.url); a.crossOrigin = 'anonymous';
+          a.loop = !!pl.loop; // v0.7 BGM loop-to-fill
           const srcNode = graph.ctx.createMediaElementSource(a);
           const g = graph.ctx.createGain();
-          g.gain.value = pl.volume * (snd.category === 'Background Music' && ed.audioFx.enabled
-            ? duckGain(ed.audioFx.bgmDucking) : 1);
+          const duckAmt = (pl.duck || snd.category === 'Background Music') && ed.audioFx.enabled
+            ? ed.audioFx.bgmDucking : 0;
+          g.gain.value = bgmGainAt(pl, pl.start + Math.max(0.01, pl.fadeIn), total, duckAmt, true);
+          // fade-out envelope near the end of the timeline
+          if (pl.fadeOut > 0 && total > pl.fadeOut) {
+            const t0 = graph.ctx.currentTime;
+            g.gain.setValueAtTime(g.gain.value, t0 + Math.max(0, total - pl.fadeOut));
+            g.gain.linearRampToValueAtTime(0.0001, t0 + total);
+          }
           srcNode.connect(g); g.connect(dest);
           placementAudios.push(a);
           window.setTimeout(() => { a.play().catch(() => {}); }, Math.max(0, pl.start * 1000));
@@ -751,6 +898,10 @@ export default function App() {
             ctx.fillStyle = preset ? preset.color : ed.subColor;
             ctx.fillText(line, cv.width / 2, y + i * size * 1.25); });
         }
+        const ttl = curEd.titles.find(x => playheadRef.current >= x.start && playheadRef.current <= x.end);
+        if (ttl) drawTitle(ctx, ttl.text, titleStyleOf(ttl.styleId),
+          { x: cv.width * 0.04, y: cv.height * ttl.yPct / 100 - cv.height * 0.09 * ttl.scale,
+            w: cv.width * 0.92, h: cv.height * 0.18 * ttl.scale }, ttl.scale);
         setExportPct(Math.min(100, Math.round(playheadRef.current / Math.max(0.1, total) * 100)));
         requestAnimationFrame(draw);
       }; draw();
@@ -1724,7 +1875,7 @@ export default function App() {
     <div className="editor">
       <div className="work">
         <div className="panel">
-          <div className="tabs">{([['Media', t('tabMedia')], ['Templates', t('tabTemplates')], ['Stickers', t('tabStickers')], ['Background', t('tabBackground')], ['Sounds', t('tabSounds')], ['Transitions', t('tabTransitions')], ['Subtitles', t('tabSubtitles')], ['ASR', t('tabAsr')]] as [string, string][]).map(([id, label]) =>
+          <div className="tabs">{([['Media', t('tabMedia')], ['Templates', t('tabTemplates')], ['Stickers', t('tabStickers')], ['Background', t('tabBackground')], ['Sounds', t('tabSounds')], ['Transitions', t('tabTransitions')], ['Subtitles', t('tabSubtitles')], ['Titles', t('tabTitles')], ['ASR', t('tabAsr')]] as [string, string][]).map(([id, label]) =>
             <button key={id} className={leftTab === id ? 'on' : ''} onClick={() => setLeftTab(id)}>{label}</button>)}</div>
           {leftTab === 'Media' && <div>
             <h3>{t('mediaLibrary')}</h3>
@@ -1762,26 +1913,59 @@ export default function App() {
               <button onClick={() => setMedia(media.filter(x => x.id !== m.id))}>{t('delete')}</button></div></div>)}
           </div>}
           {leftTab === 'Sounds' && <div>
-            <h3>{t('soundLibrary')}</h3>
-            <input type="file" accept=".mp3,.wav,.aac,.m4a,audio/*" multiple onChange={e => e.target.files && importSounds(e.target.files)} />
-            <p className="muted">{t('soundHeuristicNote')}</p>
-            <h4>{t('builtinBgm')}</h4>
-            {BGM_TRACKS.map(tr => <div key={tr.id} className="list-item">
+            <h3>{t('bgmLibraryTitle')}</h3>
+            <p className="muted">{t('bgmLibraryNote')}</p>
+            <h4>{t('bgmBuiltin')}</h4>
+            <div className="chip-row">
+              <button className={bgmMood === 'all' ? 'on' : ''} onClick={() => setBgmMood('all')}>{t('bgmMoodAll')}</button>
+              {BGM_MOODS.map(m => <button key={m.id} className={bgmMood === m.id ? 'on' : ''}
+                onClick={() => setBgmMood(m.id)}>{lang === 'zh-CN' ? m.labelZh : m.labelEn}</button>)}
+            </div>
+            {BGM_TRACKS.filter(tr => bgmMood === 'all' || tr.mood === bgmMood).map(tr => <div key={tr.id} className="list-item">
               <b>{lang === 'zh-CN' ? tr.labelZh : tr.labelEn}</b>{' '}
-              <span className="badge">{tr.mood} · {tr.bpm} BPM</span>
+              <span className="badge">{(BGM_MOODS.find(m => m.id === tr.mood) || {} as any)[lang === 'zh-CN' ? 'labelZh' : 'labelEn'] || tr.mood} · {tr.bpm} BPM</span>
               <div className="row">
-                <button onClick={() => { const snd = builtinBgmSound(tr.id);
-                  patch({ placements: [...ed.placements.filter(pl => pl.soundId !== snd.id),
-                    { id: uid(), soundId: snd.id, name: snd.name, start: 0, volume: VIRAL_RECIPE.bgmVolume, fadeIn: 1, fadeOut: 2 }] }); }}>
-                  {t('bgmUsePad')}</button>
+                <button onClick={() => audition(builtinBgmSound(tr.id).url, tr.id)}>
+                  {auditionId === tr.id ? t('bgmStop') : `▶ ${t('bgmAudition')}`}</button>
+                <button className="primary" onClick={() => useBgmPad(builtinBgmSound(tr.id))}>{t('bgmUsePadLoop')}</button>
                 <button onClick={() => addSoundToTimeline(builtinBgmSound(tr.id))}>{t('useAtPlayhead')}</button>
               </div></div>)}
+            <h4>{t('bgmMine')}</h4>
+            <label className="row">{t('bgmUpload')}
+              <input type="file" accept=".mp3,.wav,.aac,.m4a,.ogg,audio/*" multiple
+                onChange={e => e.target.files && uploadUserBgm(e.target.files)} /></label>
+            {userBgm.length === 0 && <p className="muted">{t('bgmEmpty')}</p>}
+            {userBgm.map(({ meta, url }) => { const snd = sounds.find(x => x.id === meta.id); return (
+              <div key={meta.id} className="list-item">
+                <b>{meta.favorite ? '⭐ ' : ''}{meta.name}</b><br />
+                <small>{meta.format} · {fmt(meta.duration)}</small>
+                <div className="row">
+                  <button onClick={() => audition(url, meta.id)}>{auditionId === meta.id ? t('bgmStop') : `▶ ${t('bgmAudition')}`}</button>
+                  {snd && <button className="primary" onClick={() => useBgmPad(snd)}>{t('bgmUsePadLoop')}</button>}
+                  {snd && <button onClick={() => addSoundToTimeline(snd)}>{t('useAtPlayhead')}</button>}
+                  <button onClick={() => patchUserBgm(meta.id, { favorite: !meta.favorite })}>⭐</button>
+                  <button onClick={() => removeUserBgm(meta.id)}>{t('delete')}</button>
+                </div>
+                <div className="row">
+                  <select value={meta.category} onChange={e => patchUserBgm(meta.id, { category: e.target.value })}>
+                    {BGM_MOODS.map(m => <option key={m.id} value={m.id}>{lang === 'zh-CN' ? m.labelZh : m.labelEn}</option>)}
+                  </select>
+                  <input value={meta.keywords} placeholder={t('bgmTags')} style={{ flex: 1 }}
+                    onChange={e => patchUserBgm(meta.id, { keywords: e.target.value })} />
+                </div>
+              </div>); })}
+            <h4>{t('builtinBgm')}</h4>
             {SFX_DEFS.map(d => <div key={d.id} className="list-item">
               <b>{lang === 'zh-CN' ? d.labelZh : d.labelEn}</b>
               <div className="row">
+                <button onClick={() => audition(builtinSfxSound(d.id).url, d.id)}>
+                  {auditionId === d.id ? t('bgmStop') : `▶ ${t('bgmAudition')}`}</button>
                 <button onClick={() => addSoundToTimeline(builtinSfxSound(d.id))}>{t('useAtPlayhead')}</button>
               </div></div>)}
-            {sounds.map(s => <div key={s.id} className="list-item">
+            <h4>{t('soundLibrary')}</h4>
+            <input type="file" accept=".mp3,.wav,.aac,.m4a,audio/*" multiple onChange={e => e.target.files && importSounds(e.target.files)} />
+            <p className="muted">{t('soundHeuristicNote')}</p>
+            {sounds.filter(x => x.source !== 'user' && !x.id.startsWith('builtin-')).map(s => <div key={s.id} className="list-item">
               <b>{s.favorite ? '⭐ ' : ''}{s.name}</b><br /><small>{s.format} · {fmt(s.duration)}{s.keywords ? ` · ${s.keywords}` : ''}</small>
               <audio src={s.url} controls style={{ width: '100%', height: 32 }} />
               <div className="row"><select value={s.category} onChange={e => setSounds(sounds.map(x => x.id === s.id ? { ...x, category: e.target.value } : x))}>
@@ -1796,7 +1980,16 @@ export default function App() {
                 <label>{t('fadeIn')}<input type="number" step={0.1} min={0} value={p.fadeIn} style={{ width: 64 }}
                 onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, fadeIn: +e.target.value } : x) })} /></label>
                 <label>{t('fadeOut')}<input type="number" step={0.1} min={0} value={p.fadeOut} style={{ width: 64 }}
-                onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, fadeOut: +e.target.value } : x) })} /></label>
+                onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, fadeOut: +e.target.value } : x) })} /></label></div>
+              <div className="row">
+                <label style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <input type="checkbox" checked={!!p.loop}
+                    onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, loop: e.target.checked } : x) })} />
+                  {t('bgmLoop')}</label>
+                <label style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <input type="checkbox" checked={!!p.duck}
+                    onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, duck: e.target.checked } : x) })} />
+                  {t('bgmDuck')}</label>
                 <button onClick={() => patch({ placements: ed.placements.filter(x => x.id !== p.id) })}>{t('remove')}</button></div></div>)}
           </div>}
           {leftTab === 'Transitions' && <div>
@@ -1844,6 +2037,17 @@ export default function App() {
               <button onClick={() => patch({ cues: offsetCues(ed.cues, cueOffset) })}>{t('shiftAllCues')}</button>
             </div>
             <p className="muted">{t('cueTimesNote')}</p>
+            <h4>{t('alignTitle')}</h4>
+            <p className="muted">{t('alignNote')}</p>
+            <div className="row">
+              <button onClick={runAlignAudit}>{t('alignRun')}</button>
+              <button className="primary" onClick={fixAlign} disabled={!ed.cues.length}>{t('alignFix')}</button>
+              {alignAudit && Math.abs(alignAudit.offsetSec) >= 0.05 &&
+                <button onClick={applyAlignOffset}>{t('alignApplyOffset', { sec: alignAudit.offsetSec.toFixed(2) })}</button>}
+            </div>
+            {alignAudit && <p className="muted">{t('alignReport', { n: alignAudit.count,
+              ov: alignAudit.overlaps, cr: alignAudit.crowded, tl: alignAudit.tooLong,
+              off: alignAudit.offsetSec.toFixed(2), score: alignAudit.score })}</p>}
             {[...ed.cues].sort((a, b) => a.start - b.start).filter(c => !reviewOnly || c.lowConfidence).map(c => <div key={c.id} className="list-item">
               {c.lowConfidence && <span className="badge warn">{t('needsReview')}</span>}
               {c.words?.length ? <span className="badge">{t('wordsCount', { n: c.words.length })}</span> : null}
@@ -1975,6 +2179,71 @@ export default function App() {
             </div>
             {reframeStatus && <p className="muted">{reframeStatus}</p>}
           </div>}
+          {leftTab === 'Titles' && <div>
+            <h3>{t('titlesTitle')}</h3>
+            <p className="muted">{t('titlesNote')}</p>
+            <label>{t('titleStyle')}
+              <select value={titleStyleId} onChange={e => setTitleStyleId(e.target.value)}>
+                {TITLE_STYLES.map(st => <option key={st.id} value={st.id}>{lang === 'zh-CN' ? st.nameZh : st.nameEn}</option>)}
+              </select></label>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
+              {TITLE_STYLES.map(st => (
+                <button key={st.id} title={lang === 'zh-CN' ? st.nameZh : st.nameEn}
+                  onClick={() => setTitleStyleId(st.id)}
+                  style={{ background: st.bannerColor, color: st.highlightColor, fontWeight: 900,
+                    border: titleStyleId === st.id ? '2px solid #ff7ac0' : '1px solid #2c3350',
+                    textShadow: `0 1px 0 ${st.strokeColor}` }}>Aa</button>))}
+            </div>
+            <h4>{t('titleCandidates')}</h4>
+            <div className="row">
+              <button className="primary" onClick={genTitles}>{t('titleGen')}</button>
+              <button onClick={() => placeTitle(lang === 'zh-CN' ? 'Bagong Pamagat' : 'New Title', 'manual')}>{t('titleManual')}</button>
+            </div>
+            <p className="muted">{t('titleAiPending')}</p>
+            {titleCands.map((c, i) => <div key={i} className="list-item">
+              <span className="badge">{(TITLE_TYPES.find(x => x.id === c.type) || {} as any)[lang === 'zh-CN' ? 'labelZh' : 'labelEn'] || c.type}</span>
+              <b>{c.text}</b>
+              <div className="row"><button className="primary" onClick={() => placeTitle(c.text, 'generated', c.type)}>{t('titleUse')}</button></div>
+            </div>)}
+            <h4>{t('titleLibrary')} ({TITLE_LIBRARY.length})</h4>
+            <input value={titleQuery} placeholder={t('titleSearch')} style={{ width: '100%' }}
+              onChange={e => setTitleQuery(e.target.value)} />
+            <div className="chip-row">
+              <button className={titleCat === 'all' ? 'on' : ''} onClick={() => setTitleCat('all')}>{t('titleAllCats')}</button>
+              {[...new Set(TITLE_LIBRARY.map(x => x.category))].map(cat =>
+                <button key={cat} className={titleCat === cat ? 'on' : ''} onClick={() => setTitleCat(cat)}>{cat}</button>)}
+            </div>
+            {searchTitles(titleQuery, titleCat === 'all' ? undefined : titleCat).slice(0, 60).map(item => (
+              <div key={item.id} className="list-item title-card"
+                style={{ background: titleStyleOf(titleStyleId).bannerColor }}
+                onClick={() => placeTitle(item.text.replace('{topic}', 'Diyos'), 'library', item.type)}>
+                <b style={{ color: titleStyleOf(titleStyleId).textColor,
+                  textShadow: `0 2px 0 ${titleStyleOf(titleStyleId).strokeColor}` }}>{item.text}</b>
+                <br /><small>{item.category} · {(TITLE_TYPES.find(x => x.id === item.type) || {} as any)[lang === 'zh-CN' ? 'labelZh' : 'labelEn'] || item.type}</small>
+              </div>))}
+            <h4>{t('titlePlaced')} ({ed.titles.length})</h4>
+            {ed.titles.map(ti => <div key={ti.id} className="list-item">
+              <textarea rows={2} style={{ width: '100%' }} value={ti.text}
+                onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, text: e.target.value } : x) })} />
+              <div className="row">
+                <select value={ti.styleId} onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, styleId: e.target.value } : x) })}>
+                  {TITLE_STYLES.map(st => <option key={st.id} value={st.id}>{lang === 'zh-CN' ? st.nameZh : st.nameEn}</option>)}
+                </select>
+                <button onClick={() => seek(ti.start)}>▶</button>
+                <button onClick={() => patch({ titles: ed.titles.filter(x => x.id !== ti.id) })}>{t('delete')}</button>
+              </div>
+              <div className="row">
+                <label>{t('titleStart')}<input type="number" step={0.1} min={0} value={ti.start.toFixed(1)} style={{ width: 64 }}
+                  onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, start: +e.target.value } : x) })} /></label>
+                <label>{t('titleEnd')}<input type="number" step={0.1} min={0} value={ti.end.toFixed(1)} style={{ width: 64 }}
+                  onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, end: +e.target.value } : x) })} /></label>
+                <label>{t('titleY')}<input type="range" min={6} max={85} value={ti.yPct}
+                  onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, yPct: +e.target.value } : x) })} /></label>
+                <label>{t('titleScale')}<input type="range" min={0.5} max={1.6} step={0.05} value={ti.scale}
+                  onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, scale: +e.target.value } : x) })} /></label>
+              </div>
+            </div>)}
+          </div>}
           {leftTab === 'ASR' && <div>
             <h3>{t('asrTitle')}</h3>
             <div className="row">
@@ -2097,6 +2366,26 @@ export default function App() {
                       paintOrder: 'stroke fill', textShadow: '0 3px 8px rgba(0,0,0,.8)' } as React.CSSProperties
                   : { bottom: `${ed.subBottom}%`, fontSize: ed.subSize, color: ed.subColor }}>{renderActiveCue()}</div>;
               })()}
+              {activeTitle && (() => { const st = titleStyleOf(activeTitle.styleId); return (
+                <div className="title-overlay" style={{ top: `${activeTitle.yPct}%`,
+                  fontSize: Math.round(30 * activeTitle.scale) }}>
+                  <div style={{ display: 'inline-block', maxWidth: '94%', padding: '8px 14px',
+                    borderRadius: st.decoration === 'cloud' ? 28 : 12,
+                    background: st.decoration === 'plain' ? 'transparent'
+                      : st.decoration === 'flame' ? `linear-gradient(180deg,#7a1a05,${st.bannerColor})`
+                      : st.decoration === 'cloud' ? `radial-gradient(ellipse at 50% 40%, #ffffff55, ${st.bannerColor})`
+                      : st.bannerColor,
+                    boxShadow: '0 4px 18px rgba(0,0,0,.45)' }}>
+                    {st.decoration === 'bible' && <span>📖 </span>}
+                    {splitTitleLines(activeTitle.text).map((line, li) => (
+                      <span key={li} className="tl-line">
+                        {titleTokens(line).map((tk, i) => (
+                          <span key={i} style={{ color: tk.emphasis ? st.highlightColor : st.textColor,
+                            WebkitTextStroke: `1.5px ${st.strokeColor}`, paintOrder: 'stroke fill',
+                            textShadow: '0 3px 8px rgba(0,0,0,.8)' } as React.CSSProperties}>{tk.word} </span>))}
+                      </span>))}
+                  </div>
+                </div>); })()}
             </> : <div style={{ padding: 30, textAlign: 'center' }} className="muted">
               <p style={{ fontSize: 40 }}>🎬</p><p>{t('importToBegin')}<br />{t('shareProject')}</p>
               <input type="file" accept="video/*" onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} /></div>}
@@ -2194,6 +2483,26 @@ export default function App() {
           </div>}
           {rightTab === 'Silence' && <div>
             {!qikouOpen && <button className="primary" onClick={() => setQikouOpen(true)}>{t('qikouOpen')}</button>}
+            <div className="qikou-card">
+              <h3 style={{ margin: '0 0 4px' }}>{t('adaptiveTitle')}</h3>
+              <p className="muted">{t('adaptiveNote')}</p>
+              <div className="row">
+                <button className="primary" onClick={runAdaptive} disabled={!source}>{t('adaptiveRun')}</button>
+                {adaptive && <button className="qikou-primary" onClick={applyAdaptiveRec}>{t('adaptiveApply')}</button>}
+              </div>
+              {adaptive && <>
+                <p className="muted">{t('adaptiveResult', {
+                  wpm: Math.round(adaptive.speech.wpm),
+                  pace: t(adaptive.speech.pace === 'fast' ? 'paceFast' : adaptive.speech.pace === 'slow' ? 'paceSlow' : 'paceNormal'),
+                  sps: adaptive.speech.syllablesPerSec.toFixed(1),
+                  sp: adaptive.speech.sentencePauseMedian.toFixed(2),
+                  tone: t(adaptive.tone.intensity === 'strong' ? 'toneStrong' : adaptive.tone.intensity === 'soft' ? 'toneSoft' : 'toneNormal'),
+                  dyn: adaptive.tone.dynamicRangeDb.toFixed(0) })}</p>
+                <p className="muted">{t('adaptiveRecommend', {
+                  min: adaptive.rec.minPauseSec.toFixed(2), pad: adaptive.rec.breathingPaddingSec.toFixed(2),
+                  sens: adaptive.rec.noiseSensitivity })}</p>
+              </>}
+            </div>
             {qikouOpen && <div className="qikou-card">
               <div className="qikou-head"><span className="qikou-scissors">✂️</span>
                 <div><h3 style={{ margin: 0 }}>{t('qikouTitle')}</h3>
@@ -2469,6 +2778,12 @@ export default function App() {
           {ed.broll.map(b => <div key={b.id} className="clip"
             style={{ left: b.start * pxPerSec, width: Math.max(24, (b.end - b.start) * pxPerSec), height: 20, top: 5, background: '#14402a', borderColor: '#2a8a5a' }}
             onClick={() => seek(b.start)}>🎞 {b.label}</div>)}
+          <div className="playhead" style={{ left: playhead * pxPerSec }} />
+        </div>}
+        {ed.titles.length > 0 && <div className="track" style={{ height: 30, width: Math.max(600, total * pxPerSec) }}>
+          {ed.titles.map(ti => <div key={ti.id} className="clip"
+            style={{ left: ti.start * pxPerSec, width: Math.max(24, (ti.end - ti.start) * pxPerSec), height: 20, top: 5, background: '#5a2a12', borderColor: '#ffb02a' }}
+            onClick={() => { setLeftTab('Titles'); seek(ti.start); }}>🏷 {ti.text.slice(0, 18)}</div>)}
           <div className="playhead" style={{ left: playhead * pxPerSec }} />
         </div>}
         {ed.stickers.length > 0 && <div className="track" style={{ height: 30, width: Math.max(600, total * pxPerSec) }}>

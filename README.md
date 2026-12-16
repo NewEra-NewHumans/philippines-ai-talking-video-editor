@@ -4,7 +4,7 @@
 Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，
 **全部本地运行，不上传云端**。
 
-![version](https://img.shields.io/badge/version-0.6.2-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
+![version](https://img.shields.io/badge/version-0.7.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
 
 ## 🔒 本地优先，隐私第一
 
@@ -15,6 +15,22 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 - MediaPipe 抠像/人脸模型与 FFmpeg 均已打包在软件内，不走 CDN
 
 ## ✨ 功能
+
+- **🎵 背景音乐库（v0.7）**：自带 14 首程序合成 BGM 按情绪分类（宁静/励志/
+  温暖/庄重/喜乐/夜晚/希望/祷告，无版权），试听、循环垫底整条、音量/淡入
+  淡出/说话避让；自定义上传 MP3/WAV/M4A 存入本机本地库（IndexedDB），
+  分类标签/收藏/删除，重启不丢失，导出混音
+- **🎚 自适应气口（v0.7）**：检测说话语速（词/分钟、音节率）与语气强度
+  （音量动态、句尾下降）自动推荐气口参数——快讲留白短、慢讲留白长，
+  句间/句内停顿区分；显示检测结果，推荐后仍可手动微调覆盖
+- **🎯 字幕对齐保障（v0.7）**：词级时间戳体检——重叠/扎堆/过长过短计数与
+  健康分，一键修复防扎堆；语音起始点检测整体偏移并校正；剪切后波纹
+  重映射保持对齐；导出前自动体检提醒
+- **🏷 标题库（v0.7）**：按转写文案本地规则生成标题候选（疑问式/数字式/
+  警告式/应许式/见证式等菲律宾语宗教口播风格）+ 海量内置标题文案库
+  分类搜索挑选；12+ 种花字样式（多行描边、关键词黄/红高亮、横幅/云光/
+  火焰/圣经装饰），上屏预览与导出烧录一致，位置/时长/大小可调。
+  AI 生成标题需自备 API 密钥，默认关闭，未配置时标注「待接入」
 
 - **🔥 爆款口播一键配方（v0.6）**：按目标成片参数一键套用——强力气口（最小停顿
   0.4 秒）+ 120% 构图 + 动态缩放 + 黄字黑边短句字幕（2–4 词/段）+ 白衬线

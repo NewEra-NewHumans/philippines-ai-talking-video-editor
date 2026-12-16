@@ -5,7 +5,7 @@
  * imported project cannot phone home (tracking pixel / SSRF in browser mode);
  * only blob:/data: images created in this session survive.
  */
-import type { Aspect, BrollItem, Clip, Cue, Keyframe, SoundPlacement, StickerItem } from './types';
+import type { Aspect, BrollItem, Clip, Cue, Keyframe, SoundPlacement, StickerItem, TitleItem } from './types';
 import { uid } from './types';
 
 const MAX_ITEMS = 5000;
@@ -19,7 +19,7 @@ const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'obj
 
 export interface SanitizedEditable {
   clips: Clip[]; cues: Cue[]; keyframes: Keyframe[]; placements: SoundPlacement[];
-  stickers: StickerItem[]; broll: BrollItem[]; subStyle: 'viral' | 'emphasis' | 'custom';
+  stickers: StickerItem[]; broll: BrollItem[]; titles: TitleItem[]; subStyle: 'viral' | 'emphasis' | 'custom';
   cardFrame: boolean; cardColor: string;
   aspect: Aspect; subSize: number; subColor: string;
   subBottom: number; highlight: string; cuesTimeline: boolean;
@@ -74,6 +74,7 @@ export function sanitizeEditable(raw: unknown): SanitizedEditable {
     id: str(p.id, 64) || uid(), soundId: str(p.soundId, 64), name: str(p.name, 300),
     start: num(p.start, 0, 0, 86400), volume: num(p.volume, 0.8, 0, 2),
     fadeIn: num(p.fadeIn, 0.1, 0, 10), fadeOut: num(p.fadeOut, 0.2, 0, 10),
+    loop: p.loop === true, duck: p.duck === true,
   }));
   const stickers: StickerItem[] = arr(r.stickers).filter(isObj).map(s => {
     const url = typeof s.imageUrl === 'string' ? s.imageUrl : '';
@@ -102,10 +103,17 @@ export function sanitizeEditable(raw: unknown): SanitizedEditable {
       source: (['builtin', 'user', 'ai'].includes(b.source) ? b.source : 'builtin') as BrollItem['source'],
     };
   });
+  const titles: TitleItem[] = arr(r.titles).filter(isObj).map(ti => ({
+    id: str(ti.id, 64) || uid(), text: str(ti.text, 300), styleId: str(ti.styleId, 64),
+    start: num(ti.start, 0, 0, 86400), end: num(ti.end, 0, 0, 86400),
+    yPct: num(ti.yPct, 16, 2, 92), scale: num(ti.scale, 1, 0.4, 2),
+    source: (['generated', 'library', 'manual'].includes(ti.source) ? ti.source : 'manual') as TitleItem['source'],
+    titleType: str(ti.titleType, 40) || undefined,
+  }));
   const background = scalars(r.background);
   background.bgImageUrl = ''; // object URLs don't survive import anyway
   return {
-    clips, cues, keyframes, placements, stickers, broll,
+    clips, cues, keyframes, placements, stickers, broll, titles,
     subStyle: (['viral', 'emphasis', 'custom'].includes(r.subStyle) ? r.subStyle : 'custom') as 'viral' | 'emphasis' | 'custom',
     cardFrame: r.cardFrame === true,
     cardColor: typeof r.cardColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(r.cardColor) ? r.cardColor : '#f6c9d4',

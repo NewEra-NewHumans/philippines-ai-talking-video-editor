@@ -271,3 +271,35 @@ tl 0.989, 537 words — same as reference analysis), real pipeline code:
   command verified locally: synthetic HEVC/AAC -> H.264/AAC preview.
 - Not verified: Maria's exact file codec and Windows GUI playback (needs her
   machine); CUDA fallback path logic reviewed but no NVIDIA GPU here.
+
+## v0.7.0 (2026-12-16) — BGM library / adaptive pause / subtitle alignment / title library
+- Maria's four additions: (1) background-music library — built-in expanded
+  6→14 procedural tracks by mood （宁静/励志/温暖/庄重/喜乐/夜晚/希望/祷告，
+  minor voicing for solemn/night), audition, loop-under-whole-video,
+  volume/fade/duck; custom uploads (mp3/wav/m4a/aac/ogg ≤50MB) persist in
+  IndexedDB local library with category/tags/favorite/delete, restored on
+  launch, mixed into export with loop + fade-out envelope. (2) Adaptive
+  pause cut: speech pace (wpm/syllable rate, sentence vs intra pauses) +
+  tone (dynamics, sentence-end drop) → recommended min-pause/padding/
+  sensitivity (fast talker shorter padding, slow longer), shown in the
+  Silence tab, applied to the 气口 panel, still manually adjustable.
+  (3) Subtitle alignment: audit (overlap/crowded/too-long/too-short,
+  health score), one-click fix (de-overlap, min gap/duration, split long
+  by word timings), speech-onset offset detection + correction, ripple
+  remap keeps titles aligned too, pre-export audit warning.
+  (4) Title library: local-rule candidates from transcript (question/
+  number/warning/promise/testimony/command/verse), 240+ built-in
+  Tagalog title templates in 8 categories with search, 12+ display-type
+  styles (outlined multi-line, keyword highlight, banner/ribbon/cloud/
+  flame/bible/rays decorations), placed titles preview on stage and burn
+  into export; AI title generation labeled 待接入 (own API key, off).
+- Adaptive benchmark on Maria's 3 real videos (Whisper small words):
+  video1 174.6 wpm fast → minPause 0.69s/padding 0.13s; video2 161.7 wpm
+  → 0.74/0.14; video3 160.1 wpm → 0.75/0.14 (finished, tightly edited
+  films; raw footage will read slower and get longer padding).
+- `npm test` — **198/198 passed** (16 files; new bgm 16 + adaptive 22 +
+  align + titles suites). `npm run build` passed (JS 437.12 kB / gzip
+  144.06 kB). Preview smoke HTTP 200.
+- Not tested: real-browser IndexedDB upload→restart restore, title
+  burn-in visual check and BGM loop mix on Maria's Windows machine;
+  workflow default version bumped to v0.7.0 (Maria syncs/runs release).
