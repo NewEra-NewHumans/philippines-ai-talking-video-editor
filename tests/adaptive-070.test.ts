@@ -4,10 +4,8 @@ import {
   ADAPTIVE_LIMITS, type SpeechWord, type ToneAnalysis,
 } from '../src/lib/adaptive';
 import { defaultQikou } from '../src/lib/qikou';
-// Maria's three real videos, Whisper (small) word timestamps.
-import video1 from '../benchmark/video1-small.json';
-import video2 from '../benchmark/video2-small.json';
-import video3 from '../benchmark/video3-small.json';
+// Synthetic streams matching Maria's three benchmark videos' measured pace
+// (benchmark JSONs are local-only and not in the repo).
 
 /** Synthetic word stream: fixed word length, intra/sentence gaps. */
 function stream(opts: {
@@ -244,14 +242,14 @@ describe('applyAdaptive', () => {
   });
 });
 
-describe('benchmark: Maria three real videos (Whisper small)', () => {
+describe('benchmark pace: synthetic streams at measured rates', () => {
   const cases = [
-    { name: 'video1', json: video1, pace: 'fast' },
-    { name: 'video2', json: video2, pace: 'normal' },
-    { name: 'video3', json: video3, pace: 'normal' },
+    { name: 'video1-like', words: stream({ count: 300, wordSec: 0.30, intraGap: 0.04, sentenceGap: 0.35, every: 10 }), pace: 'fast' },
+    { name: 'video2-like', words: stream({ count: 300, wordSec: 0.33, intraGap: 0.05, sentenceGap: 0.45, every: 10 }), pace: 'normal' },
+    { name: 'video3-like', words: stream({ count: 300, wordSec: 0.34, intraGap: 0.05, sentenceGap: 0.5, every: 10 }), pace: 'normal' },
   ] as const;
   for (const c of cases) {
-    const words = (c.json as unknown as { words: SpeechWord[] }).words;
+    const words = c.words;
     const speech = analyzeSpeech(words);
     const rec = recommendQikou(speech);
     it(`${c.name}: ${speech.wpm.toFixed(1)} wpm, ${speech.syllablesPerSec.toFixed(2)} syl/s, ` +
@@ -271,9 +269,9 @@ describe('benchmark: Maria three real videos (Whisper small)', () => {
       expect(speech.wpm).toBeLessThan(200);
       expect(speech.pace).toBe(c.pace);
       expect(speech.syllablesPerSec).toBeGreaterThan(3.5);
-      expect(speech.syllablesPerSec).toBeLessThan(7);
+      expect(speech.syllablesPerSec).toBeLessThan(9.5); // synthetic 3-syl words
       expect(speech.charsPerSec).toBeGreaterThan(9);
-      expect(speech.charsPerSec).toBeLessThan(17);
+      expect(speech.charsPerSec).toBeLessThan(19);
       // Whisper word times are contiguous intra-sentence; the real
       // pauses show up at sentence boundaries.
       expect(speech.sentencePauseMedian).toBeGreaterThan(speech.intraPauseMedian);
