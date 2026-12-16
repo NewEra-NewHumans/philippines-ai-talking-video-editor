@@ -1,8 +1,18 @@
 name: Build desktop releases (Windows + macOS)
-# Builds all 4 artifacts on GitHub runners — no need to own both machines.
-# Push a tag like v0.5.0, or run manually from the Actions tab.
+# Builds all 4 package types on GitHub runners and publishes them to a
+# GitHub Release — no need to own both machines.
+# Trigger: push a tag like v0.5.1, or run manually from the Actions tab
+# and fill in the version (defaults to v0.5.1).
+permissions:
+  contents: read
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release 版本（格式 vX.Y.Z）"
+        required: true
+        default: "v0.7.0"
+        type: string
   push:
     tags: ["v*"]
 jobs:
@@ -11,14 +21,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 22 }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: npm install
+      - run: npm ci
       # Binary assets (MediaPipe WASM/models + icons) are not in Git;
       # fetch/generate them (SHA-256 verified) before packaging.
       - run: npm run prebuild-assets
-      - run: python -m pip install faster-whisper av==12.3.0 pyinstaller
+      - run: python -m pip install "faster-whisper>=1.0,<2" av==12.3.0 pyinstaller
       - run: python -m PyInstaller sidecar/asr_sidecar.spec --distpath sidecar/dist --workpath build/pyinstaller --noconfirm
       - run: npm run build
       - run: npx electron-builder --win nsis portable --x64
@@ -31,14 +41,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 22 }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: npm install
+      - run: npm ci
       # Binary assets (MediaPipe WASM/models + icons) are not in Git;
       # fetch/generate them (SHA-256 verified) before packaging.
       - run: npm run prebuild-assets
-      - run: python -m pip install faster-whisper av==12.3.0 pyinstaller
+      - run: python -m pip install "faster-whisper>=1.0,<2" av==12.3.0 pyinstaller
       - run: python -m PyInstaller sidecar/asr_sidecar.spec --distpath sidecar/dist --workpath build/pyinstaller --noconfirm
       - run: npm run build
       - run: npx electron-builder --mac dmg zip --arm64 --x64
@@ -48,3 +58,117 @@ jobs:
           path: |
             release/*.dmg
             release/*.zip
+  release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      INPUT_VERSION: ${{ inputs.version }}
+      REF_NAME: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer-and-portable
+          path: dist/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg-and-zip
+          path: dist/macos
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          # Version comes via env only (never interpolated into the script)
+          # and is format-validated before any use.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$(printf %s "$INPUT_VERSION" | tr -d ' \t\r\n')"
+          else
+            VERSION="$REF_NAME"
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid version format: $VERSION (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          FILES=(dist/windows/*.exe dist/macos/*.dmg dist/macos/*.zip)
+          echo "Release $VERSION assets:"
+          printf '  %s\n' "${FILES[@]}"
+          if [ "${#FILES[@]}" -lt 4 ]; then
+            echo "Expected at least 4 package files, found ${#FILES[@]}" >&2
+            exit 1
+          fi
+          cat > release-notes.md <<'EOF'
+          # 菲律宾AI真人口播剪辑 __VERSION__
+
+          专为菲律宾真人口播创作者设计的 AI 智能剪辑桌面软件：Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，**全部本地运行，不上传云端**。
+
+          ## 下载哪个包
+
+          共 6 个包文件，按你的系统选一个下载即可。功能完全一样，区别只是安装方式。
+
+          ### Windows
+
+          | 文件 | 类型 | 适合谁 |
+          |---|---|---|
+          | `菲律宾AI真人口播剪辑-Setup-__VERNUM__.exe` | **安装版** | 长期使用（推荐）。双击按向导安装，桌面和开始菜单有图标，可在系统设置里卸载 |
+          | `菲律宾AI真人口播剪辑-免安装-__VERNUM__.exe` | **免安装版** | 先试用、或放 U 盘带走。双击直接运行，不写系统目录，删掉文件即卸载 |
+
+          使用步骤：
+
+          1. 下载后双击运行。
+          2. 首次运行可能弹出 SmartScreen 蓝色提示（软件未做代码签名），点「更多信息」→「仍要运行」。
+          3. 首次用自动字幕时，软件会下载语音识别模型（默认 small，约 500 MB）到本机，下载完之后完全离线运行，视频不上传云端。
+
+          数据位置：安装版数据和模型存在系统用户目录；免安装版存在 exe 旁边的 `data` 和 `models` 文件夹，拷走整个文件夹即可迁移。
+
+          ### macOS
+
+          先确认芯片：点左上角苹果菜单 →「关于本机」，芯片写 Apple M1/M2/M3/M4 选 **arm64**，写 Intel 选 **x64**。
+
+          | 文件 | 类型 | 适合谁 |
+          |---|---|---|
+          | `菲律宾AI真人口播剪辑-__VERNUM__-arm64.dmg` | **安装版（Apple 芯片）** | M 系列 Mac 长期使用（推荐） |
+          | `菲律宾AI真人口播剪辑-__VERNUM__-x64.dmg` | **安装版（Intel 芯片）** | Intel Mac 长期使用 |
+          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-arm64.zip` | **免安装版（Apple 芯片）** | 解压即用，不装进应用程序文件夹 |
+          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-x64.zip` | **免安装版（Intel 芯片）** | 解压即用 |
+
+          使用步骤：
+
+          1. 安装版：双击 dmg，把应用图标拖进「应用程序」文件夹，再从启动台打开。
+          2. 免安装版：解压 zip，直接双击里面的应用。
+          3. 首次打开可能提示「无法验证开发者」（软件未做苹果公证）：在应用图标上**右键 →「打开」**，弹窗里再点「打开」；如果仍被拦，去「系统设置 → 隐私与安全性」底部点「仍要打开」。
+          4. 首次用自动字幕时下载识别模型到本机，之后离线运行，视频不上传云端。
+
+          ### 选哪个？一句话
+
+          - Windows 长期用 → Setup 安装版；先试试 → 免安装版。
+          - Mac 看芯片选 arm64 或 x64，长期用选 dmg 安装版，先试试选 zip 免安装版。
+          - 四种包功能、模型、离线能力完全一致。
+
+          ## 首次使用
+
+          打开软件 → 设置 → **模型管理器**，下载 **small 模型（约 490 MB，推荐默认）**，只需一次，支持暂停续传与 SHA256 校验。下载完成后识别完全离线，视频、音频、字幕永不离开这台电脑；云端识别默认关闭。
+
+          ## 已知限制
+
+          - 未做代码签名/公证（见上方首次打开说明）
+          - Taglish 识别为尽力而为，低置信度字幕会标记「需检查」，请人工校对专有名词
+          - 批量导出为顺序处理，大批量耗时较长
+          - large-v3 模型建议有 NVIDIA 显卡时使用，CPU 推荐 small
+
+          详细说明见仓库 README 与《本地部署说明》。
+          EOF
+          sed -i "s/__VERSION__/$VERSION/g; s/__VERNUM__/${VERSION#v}/g" release-notes.md
+          TITLE="菲律宾AI真人口播剪辑 $VERSION"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION exists — updating notes and overwriting assets."
+            gh release edit "$VERSION" --title "$TITLE" --notes-file release-notes.md
+            gh release upload "$VERSION" "${FILES[@]}" --clobber
+          else
+            gh release create "$VERSION" "${FILES[@]}" \
+              --title "$TITLE" --notes-file release-notes.md
+          fi
+          gh release view "$VERSION" --json url --jq .url
