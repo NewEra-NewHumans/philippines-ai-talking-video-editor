@@ -365,7 +365,7 @@ export interface ImageGenSettings {
   enabled: boolean;        // default OFF, opt-in with upload warning
   endpoint: string;        // OpenAI-compatible /images/generations
   model: string;
-  apiKey: string;          // localStorage only, like cloud ASR key
+  apiKey: string;          // browser mode only, in-memory; desktop key lives in main-process safeStorage (v0.7.1)
 }
 export const defaultImageGenSettings = (): ImageGenSettings => ({
   enabled: false,
@@ -391,13 +391,31 @@ export function parseImageResponse(json: any): string {
   const msg = json?.error?.message;
   throw new Error(typeof msg === 'string' && msg ? msg : 'Image API returned no image');
 }
+export interface ImageTransportResult { ok: boolean; status?: number; bodyText?: string; error?: string; }
 export async function generateImage(
   s: ImageGenSettings, prompt: string,
   fetchFn: typeof fetch = fetch,
+  /** Desktop: main process makes the request with the safeStorage key. */
+  transport?: (req: { endpoint: string; model: string; prompt: string }) => Promise<ImageTransportResult>,
 ): Promise<string> {
   if (!s.enabled) throw new Error('AI image generation is off （待接入）');
-  if (!s.apiKey.trim()) throw new Error('No image API key configured （待接入）');
-  if (!s.endpoint.startsWith('https://')) throw new Error('Image endpoint must be https://');
+  if (!transport && !s.apiKey.trim()) throw new Error('No image API key configured （待接入）');
+  let u: URL;
+  try { u = new URL(s.endpoint.trim()); } catch { throw new Error('Image endpoint must be a valid https:// URL'); }
+  if (u.username || u.password
+      || !(u.protocol === 'https:' || (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'))))
+    throw new Error('Image endpoint must be https:// (http only for localhost), without embedded credentials');
+  if (transport) {
+    const r = await transport({ endpoint: s.endpoint.trim(), model: s.model, prompt });
+    if (!r.ok) throw new Error(r.error || 'Image request failed in the desktop main process.');
+    let json: any = null;
+    try { json = JSON.parse(r.bodyText || ''); } catch { /* handled below */ }
+    if (!r.status || r.status < 200 || r.status >= 300) {
+      const msg = json?.error?.message;
+      throw new Error(`Image API HTTP ${r.status}${msg ? `: ${msg}` : ''}`);
+    }
+    return parseImageResponse(json);
+  }
   const { url, init } = buildImageRequest(s, prompt);
   const res = await fetchFn(url, init);
   const json = await res.json().catch(() => null);

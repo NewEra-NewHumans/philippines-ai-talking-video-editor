@@ -76,3 +76,4 @@ code{background:#0d1020;border:1px solid #2c3350;border-radius:5px;padding:1px 5
 .title-card:hover{filter:brightness(1.15)}
 .chip-row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .chip-row button.on{background:#7b2ff7;border-color:#7b2ff7}
+.update-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;background:#123524;border-bottom:1px solid #1f5c3d;color:#d7ffe9;font-size:14px}

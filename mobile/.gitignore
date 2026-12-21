@@ -1,0 +1,46 @@
+# 依赖与 Web 构建产物（CI 里 npm ci + npm run build 重新生成）
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+
+# 图标/启动图 PNG：文本快照推送通道带不了二进制，构建期由
+# scripts/generate-icons.mjs 从 ../../build/icon.svg 用 sharp 生成，
+# CI 必须在 gradle/xcodebuild 之前先跑 `npm run icons`（见 README）。
+android/app/src/main/res/**/*.png
+ios/App/App/Assets.xcassets/**/*.png
+
+# Capacitor sync 拷贝进原生工程的 Web 产物与生成配置（cap sync 重新生成）
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+ios/App/App/public/
+ios/App/App/capacitor.config.json
+ios/App/App/config.xml
+
+# Android 构建产物与本地配置
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/local.properties
+android/*.iml
+android/.idea/
+# gradle-wrapper.jar 是二进制，文本快照推不上去；CI 里用
+# `gradle wrapper --gradle-version <见 gradle-wrapper.properties>` 重新生成。
+android/gradle/wrapper/gradle-wrapper.jar
+
+# iOS 构建产物与 Pods（CI 里 pod install 重新生成）
+ios/App/Pods/
+ios/App/build/
+ios/DerivedData/
+ios/App/App.xcworkspace/xcuserdata/
+ios/App/App.xcodeproj/xcuserdata/
+*.xcuserstate
+
+# 系统与日志
+.DS_Store
+*.log
+
+# cap sync 生成的 SPM 符号链接（指向 node_modules）
+ios/App/CapApp-SPM/symlinks/

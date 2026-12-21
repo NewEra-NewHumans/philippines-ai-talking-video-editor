@@ -2,16 +2,21 @@
  * 菲律宾AI真人口播剪辑 — Electron main process (local-only deployment).
  *
  * Local-first guarantees:
- *  - No telemetry / analytics / update checks, ever.
+ *  - No telemetry / analytics. Update checks (v0.7.1) go only to the user's
+ *    own GitHub releases from the main process; downloading a package always
+ *    needs an explicit click and is SHA256-verified before it launches.
  *  - Network guard: renderer requests to external hosts are cancelled,
  *    except allowlisted model hosts while a user-initiated model download
- *    runs, and the user's own cloud-ASR origin after explicit opt-in.
+ *    runs, exact GitHub update hosts (GET only) while an update check or
+ *    download runs, and the user's own cloud origins after explicit opt-in.
+ *    Cloud ASR / image requests are made by the main process so API keys
+ *    (safeStorage-encrypted, see secrets.cjs) never enter the renderer.
  *  - Whisper models live in a local models folder (userData/models, or
  *    ./models next to the exe/.app in portable 免安装 mode) and are loaded
  *    offline (HF_HUB_OFFLINE=1 + local_files_only in the sidecar).
  *  - MediaPipe vision assets are bundled in dist/mediapipe (no CDN).
  */
-const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session, shell, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -19,6 +24,11 @@ const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { safeSend, abortDownload } = require('./ipc-guard.cjs');
+const {
+  UPDATE_API_URL, UPDATE_PAGE_URL, isUpdateHost, isAllowedUpdateUrl,
+  parseDigest, verifyDigest, safeAssetFilename, summarizeRelease, githubErrorMessage,
+} = require('./update.cjs');
+const { createSecretStore } = require('./secrets.cjs');
 /* Long-task registries, cleaned up on window close / before-quit so no
    progress callback fires into a destroyed webContents. */
 const childProcesses = new Set();
@@ -29,6 +39,9 @@ function cleanupLongTasks(){
   asrJobs.clear();
   for (const proc of childProcesses) { try{proc.kill();}catch{} }
   childProcesses.clear();
+  if (updateControl) abortDownload(updateControl);
+  for (const req of cloudJobs.values()) { try{req.destroy();}catch{} }
+  cloudJobs.clear();
 }
 
 /* ---------------- data / models directories (installed vs portable) ---------------- */
@@ -50,9 +63,17 @@ function senderOk(event) {
   try {
     const url = event.senderFrame && event.senderFrame.url;
     if (!url) return false;
-    if (url.startsWith('file://')) return true;
     const dev = process.env.VITE_DEV_SERVER_URL;
-    return !!(dev && url.startsWith(dev));
+    if (dev && url.startsWith(dev)) return true;
+    if (!url.startsWith('file://')) return false;
+    // Only our own bundled page may invoke privileged handlers — not any
+    // local HTML file that somehow ends up in a frame.
+    const { fileURLToPath } = require('url');
+    const expected = path.resolve(__dirname, '..', 'dist', 'index.html');
+    const actual = path.resolve(fileURLToPath(url.split('#')[0].split('?')[0]));
+    return process.platform === 'win32'
+      ? actual.toLowerCase() === expected.toLowerCase()
+      : actual === expected;
   } catch { return false; }
 }
 function handle(channel, fn) {
@@ -72,9 +93,10 @@ for (const d of [DATA_DIR, MODELS_DIR]) { try { fs.mkdirSync(d, { recursive: tru
 
 /* ---------------- local-only settings + network guard ---------------- */
 const SETTINGS_FILE = path.join(DATA_DIR, 'local-settings.json');
-let localSettings = { localOnly: true, cloudOptIn: false, cloudEndpoint: '' };
+let localSettings = { localOnly: true, cloudOptIn: false, cloudEndpoint: '', imageGenOptIn: false, imageEndpoint: '' };
 try { localSettings = { ...localSettings, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) }; } catch { /* first run */ }
 let modelDownloadActive = false;
+let updateActive = false; // true only during main-process update check/download
 const MODEL_DOWNLOAD_HOSTS = ['huggingface.co', 'cdn-lfs.huggingface.co', 'cdn-lfs-us-1.huggingface.co', 'cas-bridge.xethub.hf.co', 'us.aws.cdn.hf.co', 'eu.aws.cdn.hf.co'];
 // HF redirects model.bin to regional Xet CDN hosts (us.aws.cdn.hf.co etc.).
 // Allow HF's own domains only, strict suffix match; https enforced by callers.
@@ -91,7 +113,7 @@ function isValidCloudEndpoint(endpoint) {
   if (u.protocol === 'https:') return true;
   return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
 }
-function networkAllowed(url) {
+function networkAllowed(url, method) {
   let u; try { u = new URL(url); } catch { return false; }
   if (['file:', 'blob:', 'data:'].includes(u.protocol)) return true;
   // Localhost only for the Vite dev server; packaged builds must not reach local services.
@@ -101,11 +123,14 @@ function networkAllowed(url) {
     && u.origin === new URL(localSettings.cloudEndpoint).origin;
   if (u.protocol !== 'https:') return !!cloudOriginOk; // http only for localhost cloud dev endpoint
   if (modelDownloadActive && isModelDownloadHost(u.hostname)) return true;
+  // Update flow only: exact GitHub hosts, GET only, while it is running.
+  // (The update requests themselves are made by the main process.)
+  if (updateActive && isUpdateHost(u.hostname) && (!method || method === 'GET')) return true;
   return !!cloudOriginOk;
 }
 function installNetworkGuard() {
   session.defaultSession.webRequest.onBeforeRequest((details, cb) => {
-    cb({ cancel: !networkAllowed(details.url) });
+    cb({ cancel: !networkAllowed(details.url, details.method) });
   });
 }
 
@@ -116,6 +141,7 @@ function createWindow() {
       nodeIntegration: false, sandbox: true, webSecurity: true, allowRunningInsecureContent: false } });
   // Local app: never open new windows / navigate away to remote content.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-attach-webview', (e) => e.preventDefault());
   win.webContents.on('will-navigate', (e, url) => {
     const dev = process.env.VITE_DEV_SERVER_URL;
     if (!(url.startsWith('file://') || (dev && url.startsWith(dev)))) e.preventDefault();
@@ -152,6 +178,10 @@ handle('local-settings-set', async (_e, next) => {
     if (typeof next.cloudEndpoint === 'string'
         && (next.cloudEndpoint === '' || isValidCloudEndpoint(next.cloudEndpoint)))
       clean.cloudEndpoint = next.cloudEndpoint.trim().slice(0, 2048);
+    if (typeof next.imageGenOptIn === 'boolean') clean.imageGenOptIn = next.imageGenOptIn;
+    if (typeof next.imageEndpoint === 'string'
+        && (next.imageEndpoint === '' || isValidCloudEndpoint(next.imageEndpoint)))
+      clean.imageEndpoint = next.imageEndpoint.trim().slice(0, 2048);
   }
   localSettings = { ...localSettings, ...clean };
   try { fs.writeFileSync(SETTINGS_FILE, JSON.stringify(localSettings, null, 2)); } catch { /* ignore */ }
@@ -170,7 +200,11 @@ function ffmpegPath() {
   return null; // fall back to PATH
 }
 const FFMPEG_BLOCKED = new Set(['-filter_complex_script', '-filter_script', '-vf_script', '-af_script',
-  '-lavfi', '-protocol_whitelist', '-concatdec_select']);
+  '-lavfi', '-protocol_whitelist', '-concatdec_select', '-attach', '-dump_attachment',
+  '-stream_group_map', '-init_hw_device']);
+/* Filter-graph escapes that read arbitrary local files / open sockets. The
+   app's own builder only uses trim/atrim/concat/scale/pad/subtitles(.srt). */
+const FFMPEG_FILTER_BLOCKED = /(^|[;,[\]])(movie|amovie|sendcmd|zmq|lut3d|lut1d|haldclut)\b|textfile\s*=/i;
 handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
   // Renderer may only run ffmpeg (bundled or PATH), never an arbitrary binary.
   if (!Array.isArray(args) || args[0] !== 'ffmpeg' || args.length > 200
@@ -185,7 +219,25 @@ handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
     // Inputs/outputs must be local paths, not network protocols (SSRF / exfil).
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rest[i]) && !rest[i].startsWith('file://'))
       return resolve({ ok: false, error: 'Network URLs are not allowed in ffmpeg export (local-only).' });
+    // Protocol-style inputs (concat:, lavfi:, pipe:, …); Windows drives pass.
+    if (rest[i - 1] === '-i' && /^[a-z][a-z0-9+.-]*:/i.test(rest[i])
+        && !/^[a-z]:[\\/]/i.test(rest[i]) && !rest[i].startsWith('file://'))
+      return resolve({ ok: false, error: 'Only local file inputs are allowed in ffmpeg export.' });
+    // -i inputs must be real local files (no pseudo-devices / playlists).
+    if (rest[i - 1] === '-i') {
+      const inputPath = rest[i].startsWith('file://')
+        ? require('url').fileURLToPath(rest[i]) : rest[i];
+      if (!fs.existsSync(inputPath) || !fs.statSync(inputPath).isFile())
+        return resolve({ ok: false, error: `ffmpeg input file not found: ${rest[i]}` });
+    }
+    if (['-filter_complex', '-vf', '-af', '-filter:v', '-filter:a'].includes(rest[i - 1])
+        && FFMPEG_FILTER_BLOCKED.test(rest[i]))
+      return resolve({ ok: false, error: 'That ffmpeg filter is not allowed (local-only export).' });
   }
+  // Output (last arg) must be a video file path, not an option or protocol.
+  const output = rest[rest.length - 1] || '';
+  if (output.startsWith('-') || !/\.(mp4|mov|webm|mkv|m4v)$/i.test(output))
+    return resolve({ ok: false, error: 'ffmpeg output must be an .mp4/.mov/.webm/.mkv file path.' });
   const bin = ffmpegPath() || 'ffmpeg';
   const proc = trackProc(spawn(bin, rest)); let err = '';
   proc.stderr.on('data', d => { err = (err + d.toString()).slice(-8000); });
@@ -199,6 +251,8 @@ handle('ffmpeg-export', async (_e, args) => new Promise((resolve) => {
 handle('transcode-preview', async (_e, filePath) => {
   if (typeof filePath !== 'string' || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile())
     return { ok: false, error: 'Video file not found.' };
+  if (!/\.(mp4|mov|webm|mkv|avi|m4v|mpg|mpeg|wmv|flv|ts|mts)$/i.test(filePath))
+    return { ok: false, error: 'Preview repair only accepts video files.' };
   const cacheDir = path.join(DATA_DIR, 'preview-cache');
   fs.mkdirSync(cacheDir, { recursive: true });
   const key = crypto.createHash('sha256')
@@ -295,6 +349,7 @@ function httpsGetJson(url, redirects = 0, control = null) {
       });
     });
     if (control) control.req = req;
+    req.setTimeout(60_000, () => req.destroy(new Error('Timed out fetching model metadata')));
     req.on('error', (e) => reject(control && control.cancelled ? new Error('cancelled') : e));
   });
 }
@@ -355,6 +410,7 @@ function downloadFile(url, dest, onBytes, control, maxBytes = 0, redirects = 0) 
       out.on('error', reject);
       res.on('error', reject);
     });
+    req.setTimeout(120_000, () => req.destroy(new Error('Model download stalled (no data for 120s) — partial file kept, download again to resume.')));
     req.on('error', (e) => { if (control.cancelled) resolve({ cancelled: true }); else reject(e); });
     control.req = req;
   });
@@ -539,9 +595,8 @@ handle('asr-transcribe', async (event, payload) => {
 
   let inputPath = filePath, tempPath = null;
   if (!inputPath && wavBase64) {
-    const safeJob = String(jobId || Date.now()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || String(Date.now());
-    tempPath = path.join(os.tmpdir(), `ph-asr-${safeJob}.wav`);
-    fs.writeFileSync(tempPath, Buffer.from(wavBase64, 'base64'));
+    tempPath = path.join(os.tmpdir(), `ph-asr-${crypto.randomBytes(12).toString('hex')}.wav`);
+    fs.writeFileSync(tempPath, Buffer.from(wavBase64, 'base64'), { flag: 'wx', mode: 0o600 });
     inputPath = tempPath;
   }
   if (!inputPath) return { ok: false, error: 'No audio file was provided to the ASR sidecar.' };
@@ -578,4 +633,347 @@ handle('asr-transcribe', async (event, payload) => {
   if (result) return { ok: true, transcript: result };
   if (outcome.spawnError) return { ok: false, error: `Could not start ASR sidecar (${sc.cmd}): ${outcome.spawnError}` };
   return { ok: false, error: sidecarError || `ASR sidecar exited with code ${outcome.code}. ${String(outcome.stderr || '').slice(-600)}` };
+});
+
+/* ---------------- API keys (safeStorage) + cloud requests in main ----------------
+   The renderer can set/has/clear keys but can never read one back; cloud ASR
+   and AI image requests are made here so keys never enter renderer memory
+   or localStorage. Endpoints must match the origin the user configured in
+   Settings and the matching opt-in must be ON (checked in main, not just UI). */
+const secretStore = createSecretStore({
+  filePath: path.join(DATA_DIR, 'secrets.json'),
+  safeStorage,
+});
+handle('secret-status', async () => secretStore.status());
+handle('secret-set', async (_e, id, value) => secretStore.set(id, value));
+handle('secret-clear', async (_e, id) => secretStore.clear(id));
+
+const cloudJobs = new Map(); // jobId -> ClientRequest (for cancel)
+handle('cloud-cancel', async (_e, jobId) => {
+  const req = cloudJobs.get(String(jobId || ''));
+  if (req) { try { req.destroy(new Error('cancelled')); } catch { /* gone */ } }
+  return { ok: true };
+});
+
+/** POST to a user-configured cloud endpoint with the stored key.
+ *  Redirects are refused: following one could leak the Authorization header
+ *  to a different host. Response body is size-capped. */
+function cloudPost({ jobId, endpoint, apiKey, body, contentType, timeoutMs, maxBytes }) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(endpoint); } catch { return resolve({ ok: false, error: 'Invalid cloud endpoint URL.' }); }
+    const lib = u.protocol === 'https:' ? https : require('http');
+    const req = lib.request(u, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': contentType,
+        'Content-Length': body.length,
+        'User-Agent': 'ph-ai-talking-editor',
+      },
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        res.resume();
+        return resolve({ ok: false, error: `Cloud endpoint redirected (HTTP ${res.statusCode}); refusing to follow it with your API key. Check the endpoint URL in Settings.` });
+      }
+      const chunks = [];
+      let received = 0;
+      res.on('data', (d) => {
+        received += d.length;
+        if (received > maxBytes) {
+          req.destroy();
+          resolve({ ok: false, error: 'Cloud response too large — aborted.' });
+          return;
+        }
+        chunks.push(d);
+      });
+      res.on('end', () => resolve({ ok: true, status: res.statusCode, bodyText: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', (e) => resolve({ ok: false, error: String(e && e.message || e) }));
+    });
+    if (jobId) cloudJobs.set(String(jobId), req);
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('Cloud request timed out.')));
+    req.on('error', (e) => resolve({
+      ok: false,
+      error: String(e && e.message || e) === 'cancelled' ? 'cancelled' : `Could not reach the cloud endpoint (${e && e.message || e}).`,
+    }));
+    req.on('close', () => { if (jobId) cloudJobs.delete(String(jobId)); });
+    req.end(body);
+  });
+}
+
+function cloudEndpointCheck(endpoint, configured, optIn, label) {
+  if (!optIn) return `${label} is not enabled. Turn it on in Settings first (explicit opt-in).`;
+  if (!isValidCloudEndpoint(endpoint)) return `${label} endpoint must be a valid HTTPS URL (http is only allowed for localhost).`;
+  if (!configured || !isValidCloudEndpoint(configured)
+      || new URL(endpoint).origin !== new URL(configured).origin)
+    return `${label} endpoint does not match the one saved in Settings. Re-open Settings, check the endpoint, then retry.`;
+  return '';
+}
+
+handle('cloud-asr', async (_e, payload) => {
+  const { jobId, endpoint, model, wavBase64, language, prompt } = payload || {};
+  const check = cloudEndpointCheck(String(endpoint || ''), localSettings.cloudEndpoint,
+    localSettings.cloudOptIn, 'Cloud ASR');
+  if (check) return { ok: false, error: check };
+  const apiKey = secretStore.get('cloudAsr');
+  if (!apiKey) return { ok: false, error: 'No cloud ASR API key is saved. Paste your key in Settings — it is stored encrypted by the operating system, never in plaintext.' };
+  if (typeof wavBase64 !== 'string' || !wavBase64 || wavBase64.length > 200_000_000)
+    return { ok: false, error: 'Audio payload missing or too large for cloud ASR.' };
+  const modelName = typeof model === 'string' && model.trim() ? model.trim().slice(0, 200) : 'whisper-1';
+  if (language != null && language !== '' && !/^[a-z]{2,3}$/.test(String(language)))
+    return { ok: false, error: 'Invalid ASR language code.' };
+  if (prompt != null && (typeof prompt !== 'string' || prompt.length > 2000))
+    return { ok: false, error: 'Invalid ASR prompt.' };
+  const boundary = `----ph-asr-${crypto.randomBytes(12).toString('hex')}`;
+  const field = (name, value) => Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
+  const parts = [
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`),
+    Buffer.from(wavBase64, 'base64'),
+    Buffer.from('\r\n'),
+    field('model', modelName),
+    field('response_format', 'verbose_json'),
+    field('timestamp_granularities[]', 'word'),
+    field('timestamp_granularities[]', 'segment'),
+  ];
+  if (language) parts.push(field('language', String(language)));
+  if (prompt) parts.push(field('prompt', prompt));
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+  return cloudPost({
+    jobId, endpoint: String(endpoint).trim(), apiKey,
+    body: Buffer.concat(parts),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    timeoutMs: 15 * 60_000, maxBytes: 20_000_000,
+  });
+});
+
+handle('image-gen', async (_e, payload) => {
+  const { jobId, endpoint, model, prompt } = payload || {};
+  const check = cloudEndpointCheck(String(endpoint || ''), localSettings.imageEndpoint,
+    localSettings.imageGenOptIn, 'AI image generation');
+  if (check) return { ok: false, error: check };
+  const apiKey = secretStore.get('imageGen');
+  if (!apiKey) return { ok: false, error: 'No AI image API key is saved （待接入）. Paste your key in Settings — it is stored encrypted by the operating system.' };
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000)
+    return { ok: false, error: 'Invalid image prompt.' };
+  const modelName = typeof model === 'string' && model.trim() ? model.trim().slice(0, 200) : 'gpt-image-1';
+  return cloudPost({
+    jobId, endpoint: String(endpoint).trim(), apiKey,
+    body: Buffer.from(JSON.stringify({ model: modelName, prompt, n: 1, size: '1024x1536' })),
+    contentType: 'application/json',
+    timeoutMs: 5 * 60_000, maxBytes: 40_000_000,
+  });
+});
+
+/* ---------------- in-app update (user's own GitHub releases) ----------------
+   Renderer IPC takes no URL: check/download operate only on release data the
+   main process fetched itself from the fixed API URL. Packages download to
+   DATA_DIR/updates, are SHA256-verified against the asset digest, and only
+   then launched (Windows installer) or revealed for manual install
+   (portable / macOS unsigned). Video/model data never leaves the machine. */
+let lastUpdate = null;      // summarizeRelease() result incl. assetUrl (main only)
+let updateBusy = false;
+let updateControl = null;   // in-flight download control (for cancel/quit)
+
+function httpsGetUpdateJson(url, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (!isAllowedUpdateUrl(url)) return reject(new Error(`Refusing non-allowlisted update URL host: ${url}`));
+    if (redirects > 5) return reject(new Error('Too many redirects checking for updates'));
+    const req = https.get(url, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'ph-ai-talking-editor',
+      },
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return httpsGetUpdateJson(new URL(res.headers.location, url).href, redirects + 1).then(resolve, reject);
+      }
+      let buf = '';
+      res.on('data', (d) => {
+        buf += d;
+        if (buf.length > 2_000_000) { res.destroy(); reject(new Error('Update metadata response too large')); }
+      });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, bodyText: buf }));
+      res.on('error', reject);
+    });
+    req.setTimeout(15_000, () => req.destroy(new Error('Timed out connecting to GitHub')));
+    req.on('error', reject);
+  });
+}
+
+async function doUpdateCheck() {
+  updateActive = true;
+  try {
+    const { status, headers, bodyText } = await httpsGetUpdateJson(UPDATE_API_URL);
+    if (status !== 200) {
+      const info = githubErrorMessage(status, headers);
+      return { ok: false, error: info.message, rateLimited: info.rateLimited, resetAt: info.resetAt };
+    }
+    let json;
+    try { json = JSON.parse(bodyText); } catch { return { ok: false, error: 'GitHub 返回了无法解析的更新信息。可打开下载页手动查看。' }; }
+    const summary = summarizeRelease(json, app.getVersion(), {
+      platform: process.platform,
+      arch: process.arch,
+      // electron-builder portable sets PORTABLE_EXECUTABLE_DIR; a portable.txt
+      // marker install must also replace manually, never overwrite a running exe.
+      portable: process.platform === 'win32' && !!PORTABLE_ROOT,
+    });
+    if (!summary) return { ok: false, error: 'GitHub 最新发布版的版本号无法识别。可打开下载页手动查看。' };
+    lastUpdate = summary;
+    const { assetUrl, ...publicSummary } = summary;
+    return { ok: true, ...publicSummary };
+  } catch (e) {
+    return { ok: false, error: `检查更新失败：无法连接 GitHub（${String(e && e.message || e)}）。请检查网络后重试，或打开下载页。` };
+  } finally {
+    updateActive = false;
+  }
+}
+
+handle('update-check', async (_e, opts) => {
+  // Only an enum-ish flag is accepted; the URL is fixed in main.
+  const manual = !!(opts && opts.manual === true);
+  if (updateBusy) return { ok: false, error: '更新检查/下载正在进行中，请稍候。', manual };
+  updateBusy = true;
+  try { return { ...(await doUpdateCheck()), manual }; }
+  finally { updateBusy = false; }
+});
+
+handle('update-open-page', async () => {
+  const url = lastUpdate && isAllowedUpdateUrl(lastUpdate.htmlUrl) ? lastUpdate.htmlUrl : UPDATE_PAGE_URL;
+  await shell.openExternal(url);
+  return { ok: true };
+});
+
+handle('update-cancel', async () => {
+  if (updateControl) abortDownload(updateControl);
+  return { ok: true };
+});
+
+function downloadUpdatePackage(url, dest, expectedSize, onProgress, control, redirects = 0) {
+  return new Promise((resolve0, reject0) => {
+    let settled = false;
+    const resolve = (v) => { if (!settled) { settled = true; resolve0(v); } };
+    const reject = (e) => { if (!settled) { settled = true; reject0(e); } };
+    control.abort = () => resolve({ cancelled: true });
+    if (control.cancelled) return resolve({ cancelled: true });
+    if (!isAllowedUpdateUrl(url))
+      return reject(new Error(`Refusing download from non-allowlisted host: ${(() => { try { return new URL(url).hostname; } catch { return url; } })()}`));
+    if (redirects > 8) return reject(new Error('Too many redirects downloading the update package'));
+    const part = `${dest}.part`;
+    const req = https.get(url, { headers: { 'User-Agent': 'ph-ai-talking-editor' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        // Every redirect hop is re-validated against the exact host allowlist.
+        return downloadUpdatePackage(new URL(res.headers.location, url).href,
+          dest, expectedSize, onProgress, control, redirects + 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`下载更新包失败：GitHub 返回 HTTP ${res.statusCode}。可打开下载页手动下载。`));
+      }
+      control.res = res;
+      const out = fs.createWriteStream(part, { flags: 'w' });
+      control.out = out;
+      const hash = crypto.createHash('sha256');
+      let received = 0;
+      const cap = expectedSize > 0 ? expectedSize : 2_000_000_000;
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        hash.update(chunk);
+        if (received > cap) {
+          req.destroy(); out.destroy();
+          try { fs.unlinkSync(part); } catch { /* ignore */ }
+          reject(new Error('更新包大小超过发布页标注，已中止并删除。'));
+          return;
+        }
+        onProgress(received);
+      });
+      res.pipe(out);
+      out.on('finish', () => out.close(() => {
+        if (control.cancelled) return resolve({ cancelled: true, received });
+        resolve({ cancelled: false, received, sha256: hash.digest('hex'), part });
+      }));
+      out.on('error', reject);
+      res.on('error', reject);
+    });
+    control.req = req;
+    req.setTimeout(120_000, () => req.destroy(new Error('更新包下载停滞（120 秒无数据），已中止。可重试或打开下载页。')));
+    req.on('error', (e) => { if (control.cancelled) resolve({ cancelled: true }); else reject(e); });
+  });
+}
+
+handle('update-download', async (event) => {
+  if (updateBusy) return { ok: false, error: '更新检查/下载正在进行中，请稍候。' };
+  updateBusy = true;
+  updateActive = true;
+  const control = { cancelled: false, req: null, res: null, out: null, abort: null };
+  updateControl = control;
+  try {
+    if (!lastUpdate || !lastUpdate.updateAvailable) {
+      const checked = await doUpdateCheck();
+      if (!checked.ok) return checked;
+      if (!lastUpdate.updateAvailable)
+        return { ok: false, code: 'up-to-date', error: `已是最新版（v${app.getVersion()}），无需下载。` };
+    }
+    const { asset, assetUrl } = lastUpdate;
+    if (!asset || !assetUrl)
+      return { ok: false, code: 'no-asset', error: '这个平台没有可自动下载的安装包。请打开下载页手动选择对应版本。' };
+    if (!parseDigest(asset.digest))
+      return { ok: false, code: 'digest-missing', error: '发布页没有提供这个安装包的 SHA256 校验值，无法校验完整性，已拒绝自动安装。请打开下载页手动下载。' };
+    if (!isAllowedUpdateUrl(assetUrl))
+      return { ok: false, code: 'bad-url', error: '更新包下载地址不在 GitHub 白名单内，已拒绝。请打开下载页手动下载。' };
+
+    const updatesDir = path.join(DATA_DIR, 'updates');
+    fs.mkdirSync(updatesDir, { recursive: true });
+    const fileName = safeAssetFilename(asset.name);
+    const dest = path.join(updatesDir, fileName);
+    const send = (pct, stage) => safeSend(event.sender, 'update-progress', {
+      pct, received: 0, total: asset.size || 0, stage,
+    });
+    let lastPct = -1;
+    const r = await downloadUpdatePackage(assetUrl, dest, asset.size, (received) => {
+      const pct = asset.size > 0 ? Math.min(99, Math.floor(100 * received / asset.size)) : 0;
+      if (pct !== lastPct) {
+        lastPct = pct;
+        safeSend(event.sender, 'update-progress', { pct, received, total: asset.size || 0, stage: 'downloading' });
+      }
+    }, control);
+    if (r.cancelled || control.cancelled) {
+      try { fs.unlinkSync(`${dest}.part`); } catch { /* ignore */ }
+      return { ok: false, code: 'cancelled', error: '已取消下载更新包。' };
+    }
+    send(99, 'verifying');
+    if (asset.size > 0 && r.received !== asset.size) {
+      try { fs.unlinkSync(r.part); } catch { /* ignore */ }
+      return { ok: false, code: 'size-mismatch', error: `更新包大小不对（得到 ${r.received}，应为 ${asset.size}），已删除。请重试或打开下载页。` };
+    }
+    const verdict = verifyDigest(r.sha256, asset.digest);
+    if (!verdict.ok) {
+      try { fs.unlinkSync(r.part); } catch { /* ignore */ }
+      return { ok: false, code: verdict.reason, error: '更新包 SHA256 校验失败，已删除，未安装。请重试，或打开下载页手动下载。' };
+    }
+    fs.renameSync(r.part, dest);
+    safeSend(event.sender, 'update-progress', { pct: 100, received: r.received, total: asset.size || r.received, stage: 'done' });
+
+    if (asset.kind === 'win-setup') {
+      // Launch the installer visibly (never silent); user confirms each step.
+      const launchError = await shell.openPath(dest);
+      if (launchError) {
+        shell.showItemInFolder(dest);
+        return { ok: false, code: 'launch-failed', fileName, error: `安装程序启动失败：${launchError}。更新包已校验并保存在更新文件夹，请手动双击 ${fileName} 安装。` };
+      }
+      return { ok: true, action: 'installer-launched', kind: asset.kind, fileName };
+    }
+    // Portable / macOS: reveal the verified package; user installs manually.
+    shell.showItemInFolder(dest);
+    return { ok: true, action: 'manual', kind: asset.kind, fileName };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  } finally {
+    updateBusy = false;
+    updateActive = false;
+    if (updateControl === control) updateControl = null;
+  }
 });

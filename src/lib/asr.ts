@@ -66,7 +66,7 @@ export interface AsrSettings {
   localDevice: 'auto' | 'cpu' | 'cuda';
   vadFilter: boolean;
   cloudEndpoint: string;
-  cloudKey: string;              // localStorage only — see Settings warning
+  cloudKey: string;              // browser mode only, in-memory; desktop keys live in main-process safeStorage (v0.7.1), never persisted
   cloudModel: string;
 }
 export const LOCAL_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3'];
@@ -145,17 +145,34 @@ export function parseCloudResponse(json: any, model: string): Transcript {
   };
 }
 
+export interface CloudTransportResult { ok: boolean; status?: number; bodyText?: string; error?: string; }
 export interface CloudJob {
   endpoint: string; apiKey: string; model: string;
   wav: Uint8Array; mode: LanguageMode; signal: AbortSignal;
   onStage?: (stage: string, pct: number) => void;
+  /** Desktop: main process makes the request with the safeStorage key, so
+   *  the renderer never holds the key. Browser mode omits this and fetches
+   *  directly with the in-memory key. */
+  transport?: (job: CloudJob) => Promise<CloudTransportResult>;
 }
 
 /** Upload WAV to an OpenAI-compatible transcription endpoint. Cancellable via AbortSignal. */
 export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
   if (!isValidCloudEndpoint(job.endpoint)) throw new Error('Cloud endpoint must be a valid HTTPS URL (http is only allowed for localhost) — the API key and audio must never travel in plaintext.');
   if (!job.endpoint.trim()) throw new Error('Cloud endpoint is empty. Set it in Settings (e.g. https://api.openai.com/v1/audio/transcriptions).');
-  if (!job.apiKey.trim()) throw new Error('Cloud API key is empty. Paste your key in Settings — it is stored only in this browser.');
+  if (!job.transport && !job.apiKey.trim()) throw new Error('Cloud API key is empty. Paste your key in Settings — on desktop it is stored encrypted by the operating system.');
+  job.onStage?.('Uploading audio to cloud ASR…', 25);
+  let status: number;
+  let bodyText: string;
+  if (job.transport) {
+    const r = await job.transport(job);
+    if (!r.ok) {
+      if (r.error === 'cancelled') { const e = new Error('cancelled'); e.name = 'AbortError'; throw e; }
+      throw new Error(r.error || 'Cloud ASR request failed in the desktop main process.');
+    }
+    status = r.status || 0;
+    bodyText = r.bodyText || '';
+  } else {
   const form = new FormData();
   form.append('file', new Blob([job.wav as BlobPart], { type: 'audio/wav' }), 'audio.wav');
   form.append('model', job.model || 'whisper-1');
@@ -164,7 +181,6 @@ export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
   form.append('timestamp_granularities[]', 'segment');
   if (job.mode.whisperLang) form.append('language', job.mode.whisperLang);
   if (job.mode.prompt) form.append('prompt', job.mode.prompt);
-  job.onStage?.('Uploading audio to cloud ASR…', 25);
   let res: Response;
   try {
     res = await fetch(job.endpoint.trim(), {
@@ -176,12 +192,14 @@ export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
     if (e?.name === 'AbortError') throw e;
     throw new Error(`Could not reach the ASR endpoint (${e?.message || e}). Check the URL and your connection.`);
   }
+  status = res.status;
+  bodyText = await res.text();
+  }
   job.onStage?.('Transcribing on server…', 70);
-  const bodyText = await res.text();
-  if (!res.ok) {
+  if (status < 200 || status >= 300) {
     let detail = bodyText.slice(0, 400);
     try { const j = JSON.parse(bodyText); detail = j?.error?.message || detail; } catch { /* keep raw */ }
-    throw new Error(`ASR API error HTTP ${res.status}: ${detail}`);
+    throw new Error(`ASR API error HTTP ${status}: ${detail}`);
   }
   let json: any;
   try { json = JSON.parse(bodyText); } catch { throw new Error('ASR API returned non-JSON. Is this an OpenAI-compatible /audio/transcriptions endpoint?'); }
@@ -212,6 +230,20 @@ export interface DesktopBridge {
   modelCancel?: (id: string) => Promise<any>;
   modelDelete?: (id: string) => Promise<any>;
   onModelProgress?: (cb: (p: { id: string; pct: number; stage: string }) => void) => void;
+  // v0.7.1: safeStorage keys + main-process cloud requests + in-app update.
+  secretStatus?: () => Promise<{ available: boolean; backend: string; has: { cloudAsr: boolean; imageGen: boolean } }>;
+  secretSet?: (id: 'cloudAsr' | 'imageGen', value: string) => Promise<{ ok: boolean; error?: string }>;
+  secretClear?: (id: 'cloudAsr' | 'imageGen') => Promise<{ ok: boolean; error?: string }>;
+  cloudAsr?: (payload: { jobId: string; endpoint: string; model: string; wavBase64: string; language: string | null; prompt: string }) =>
+    Promise<{ ok: boolean; status?: number; bodyText?: string; error?: string }>;
+  imageGen?: (payload: { jobId: string; endpoint: string; model: string; prompt: string }) =>
+    Promise<{ ok: boolean; status?: number; bodyText?: string; error?: string }>;
+  cloudCancel?: (jobId: string) => Promise<any>;
+  updateCheck?: (manual: boolean) => Promise<any>;
+  updateDownload?: () => Promise<any>;
+  updateCancel?: () => Promise<any>;
+  updateOpenPage?: () => Promise<any>;
+  onUpdateProgress?: (cb: (p: { pct: number; received: number; total: number; stage: string }) => void) => void;
 }
 export const desktopBridge = (): DesktopBridge | null =>
   (typeof window !== 'undefined' && (window as any).desktop?.isElectron) ? (window as any).desktop : null;

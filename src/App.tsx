@@ -57,6 +57,24 @@ import { BGM_MOODS, validateBgmFile, saveUserBgm, listUserBgm, deleteUserBgm, up
 import { analyzeSpeech, analyzeTone, recommendQikou, applyAdaptive, type SpeechAnalysis, type ToneAnalysis, type QikouRecommendation } from './lib/adaptive';
 import { auditCues, fixCues, speechOnsets, estimateOffset, applyOffset, type AuditResult } from './lib/align';
 import { TITLE_TYPES, TITLE_STYLES, TITLE_LIBRARY, searchTitles, generateTitlesFromText, splitTitleLines, titleTokens, drawTitle, type TitleCandidate } from './lib/titles';
+import {
+  loadAutoUpdateCheck, saveAutoUpdateCheck, shouldShowUpdateBanner,
+  UPDATE_DISMISSED_KEY, type UpdateCheckResult,
+} from './lib/update';
+
+/** Legacy plaintext API keys (pre-v0.7.1 localStorage). Captured synchronously
+ *  on first render, before the persist effects rewrite settings without keys,
+ *  so the migration effect can move them into safeStorage and delete them. */
+function readLegacySecrets(): { cloudAsr: string; imageGen: string } {
+  try {
+    const asrSaved = JSON.parse(localStorage.getItem('ph-asr-settings') || '{}');
+    const imgSaved = JSON.parse(localStorage.getItem('ph-imggen-settings') || '{}');
+    return {
+      cloudAsr: String(asrSaved.cloudKey || localStorage.getItem('ph-asr-key') || ''),
+      imageGen: String(imgSaved.apiKey || ''),
+    };
+  } catch { return { cloudAsr: '', imageGen: '' }; }
+}
 
 const TRANSITIONS = ['None','Fade','Flash','Zoom','Push','Blur','Spin','Glitch','Wipe','Slide','Cinematic'];
 const SOUND_CATS = ['Funny','Comedy','Surprise','Pop','Whoosh','Transition','Dramatic','Applause','Emotional','Cinematic','Background Music','Notification','Impact','Click','Uncategorized'];
@@ -127,12 +145,18 @@ export default function App() {
   const [titleCat, setTitleCat] = useState('all');
   const [titleStyleId, setTitleStyleId] = useState(TITLE_STYLES[0]?.id || '');
   const [cutFxOn, setCutFxOn] = useState(true);
+  const legacySecretsRef = useRef(readLegacySecrets());
   const [imgGen, setImgGen] = useState<ImageGenSettings>(() => {
-    try { return { ...defaultImageGenSettings(), ...JSON.parse(localStorage.getItem('ph-imggen-settings') || '{}') }; }
-    catch { return defaultImageGenSettings(); }
+    try {
+      const saved = JSON.parse(localStorage.getItem('ph-imggen-settings') || '{}');
+      // Desktop: key lives in main-process safeStorage, never in renderer state.
+      // Browser: keep the legacy value in memory only (never re-persisted).
+      return { ...defaultImageGenSettings(), ...saved, apiKey: desktopBridge() ? '' : String(saved.apiKey || '') };
+    } catch { return defaultImageGenSettings(); }
   });
   const [imgGenBusy, setImgGenBusy] = useState('');
-  useEffect(() => { localStorage.setItem('ph-imggen-settings', JSON.stringify(imgGen)); }, [imgGen]);
+  // Persist settings WITHOUT the API key, always (v0.7.1).
+  useEffect(() => { localStorage.setItem('ph-imggen-settings', JSON.stringify({ ...imgGen, apiKey: '' })); }, [imgGen]);
   const [busy, setBusy] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportPct, setExportPct] = useState(0);
@@ -143,7 +167,9 @@ export default function App() {
       const saved = JSON.parse(localStorage.getItem('ph-asr-settings') || '{}');
       return { ...defaultAsrSettings(),
         cloudEndpoint: localStorage.getItem('ph-asr-endpoint') || undefined,
-        cloudKey: localStorage.getItem('ph-asr-key') || undefined, ...saved };
+        ...saved,
+        // Desktop: key in safeStorage only. Browser: in-memory only.
+        cloudKey: desktopBridge() ? '' : String(saved.cloudKey || localStorage.getItem('ph-asr-key') || '') };
     } catch { return defaultAsrSettings(); }
   });
   const [transcript, setTranscript] = useState<Transcript | null>(null);
@@ -184,6 +210,145 @@ export default function App() {
     </select>
   );
   const [notice, setNotice] = useState('');
+  // ---- v0.7.1: safeStorage API keys (desktop) ----
+  const [secretStatus, setSecretStatus] = useState<{ available: boolean; backend: string; has: { cloudAsr: boolean; imageGen: boolean } } | null>(null);
+  const [cloudKeyDraft, setCloudKeyDraft] = useState('');
+  const [imageKeyDraft, setImageKeyDraft] = useState('');
+  const [legacySecretWarn, setLegacySecretWarn] = useState(false);
+  const cloudKeyReady = desktop ? !!secretStatus?.has.cloudAsr : !!asr.cloudKey.trim();
+  const imageKeyReady = desktop ? !!secretStatus?.has.imageGen : !!imgGen.apiKey.trim();
+  async function refreshSecretStatus() {
+    if (!desktop?.secretStatus) return null;
+    try { const st = await desktop.secretStatus(); setSecretStatus(st); return st; }
+    catch { return null; }
+  }
+  useEffect(() => { // migrate legacy plaintext keys into safeStorage, then delete plaintext
+    if (!desktop?.secretStatus) return;
+    (async () => {
+      const st = await refreshSecretStatus();
+      const legacy = legacySecretsRef.current;
+      if (!legacy.cloudAsr && !legacy.imageGen) return;
+      if (!st?.available) { setLegacySecretWarn(true); setNotice(t('secretLegacyWarn')); return; }
+      let ok = true;
+      if (legacy.cloudAsr && !st.has.cloudAsr) ok = (await desktop.secretSet?.('cloudAsr', legacy.cloudAsr))?.ok === true && ok;
+      if (legacy.imageGen && !st.has.imageGen) ok = (await desktop.secretSet?.('imageGen', legacy.imageGen))?.ok === true && ok;
+      if (ok) {
+        try {
+          localStorage.removeItem('ph-asr-key');
+          const a = JSON.parse(localStorage.getItem('ph-asr-settings') || '{}'); delete a.cloudKey;
+          localStorage.setItem('ph-asr-settings', JSON.stringify(a));
+          const im = JSON.parse(localStorage.getItem('ph-imggen-settings') || '{}'); delete im.apiKey;
+          localStorage.setItem('ph-imggen-settings', JSON.stringify(im));
+        } catch { /* persist effects also strip keys */ }
+        legacySecretsRef.current = { cloudAsr: '', imageGen: '' };
+        await refreshSecretStatus();
+        setNotice(t('secretMigrated'));
+      } else {
+        setLegacySecretWarn(true);
+        setNotice(t('secretUnavailable'));
+      }
+    })().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  async function saveSecret(id: 'cloudAsr' | 'imageGen', draft: string, clearDraft: () => void) {
+    if (!desktop?.secretSet || !draft.trim()) return;
+    const r = await desktop.secretSet(id, draft);
+    if (r?.ok) { clearDraft(); await refreshSecretStatus(); setNotice(t('secretSaved')); }
+    else setNotice(r?.error === 'safe-storage-unavailable' ? t('secretUnavailable') : String(r?.error || ''));
+  }
+  async function clearSecret(id: 'cloudAsr' | 'imageGen') {
+    await desktop?.secretClear?.(id);
+    await refreshSecretStatus();
+    setNotice(t('secretNotSaved'));
+  }
+  /** Desktop cloud-ASR transport: main process holds the key and posts. */
+  const cloudTransport = (jobId: string) => async (job: any) => {
+    if (!desktop?.cloudAsr) return { ok: false, error: 'Desktop cloud ASR bridge unavailable.' };
+    const onAbort = () => { desktop.cloudCancel?.(jobId); };
+    job.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await desktop.cloudAsr({
+        jobId, endpoint: job.endpoint, model: job.model,
+        wavBase64: bytesToBase64(job.wav),
+        language: job.mode.whisperLang, prompt: job.mode.prompt,
+      });
+    } finally { job.signal?.removeEventListener('abort', onAbort); }
+  };
+  // ---- v0.7.1: in-app update (own GitHub releases; download needs a click) ----
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateMsg, setUpdateMsg] = useState('');
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updatePct, setUpdatePct] = useState<number | null>(null);
+  const [autoUpdate, setAutoUpdate] = useState<boolean>(() => loadAutoUpdateCheck());
+  const [dismissedUpdate, setDismissedUpdate] = useState<string>(() => {
+    try { return localStorage.getItem(UPDATE_DISMISSED_KEY) || ''; } catch { return ''; }
+  });
+  async function checkUpdate(manual: boolean) {
+    if (!desktop?.updateCheck) { if (manual) setUpdateMsg(t('updateDesktopOnly')); return; }
+    setUpdateBusy(true);
+    if (manual) setUpdateMsg(t('updateChecking'));
+    try {
+      const r = await desktop.updateCheck(manual);
+      setUpdateResult(r);
+      if (r?.ok) {
+        setUpdateMsg(r.updateAvailable
+          ? t('updateAvailable', { version: r.version, current: r.currentVersion })
+          : t('updateUpToDate', { version: r.currentVersion }));
+      } else if (manual) {
+        setUpdateMsg(r?.error || '');
+      } // automatic check failures stay silent (no popup, no banner)
+    } catch (e: any) {
+      if (manual) setUpdateMsg(String(e?.message || e));
+    } finally { setUpdateBusy(false); }
+  }
+  async function downloadUpdate() {
+    if (!desktop?.updateDownload) { setUpdateMsg(t('updateDesktopOnly')); return; }
+    setUpdateBusy(true); setUpdatePct(0);
+    try {
+      const r = await desktop.updateDownload();
+      if (r?.ok) {
+        const msg = r.action === 'installer-launched' ? t('updateInstallerLaunched')
+          : r.kind === 'win-portable' ? t('updateManualPortable')
+          : (r.kind === 'mac-dmg' || r.kind === 'mac-zip') ? t('updateManualMac')
+          : t('updateManualGeneric');
+        setUpdateMsg(msg); setNotice(msg);
+      } else {
+        setUpdateMsg(r?.code === 'digest-missing' ? t('updateDigestMissing')
+          : r?.code === 'no-asset' ? t('updateNoAsset')
+          : (r?.error || ''));
+      }
+    } catch (e: any) {
+      setUpdateMsg(String(e?.message || e));
+    } finally { setUpdateBusy(false); setUpdatePct(null); }
+  }
+  useEffect(() => { // delayed automatic check once after launch (version only)
+    if (!desktop?.updateCheck || !loadAutoUpdateCheck()) return;
+    const timer = setTimeout(() => { checkUpdate(false); }, 8000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    desktop?.onUpdateProgress?.((p: any) => setUpdatePct(p.pct));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const updateBanner = shouldShowUpdateBanner(updateResult, dismissedUpdate) ? (
+    <div className="update-banner">
+      <span>⬆️ {t('updateAvailable', { version: updateResult!.version!, current: updateResult!.currentVersion! })}
+        {updateResult!.asset ? ` · ${updateResult!.asset.name}` : ` · ${t('updateNoAsset')}`}
+        {updateResult!.asset && !updateResult!.asset.digestPresent ? ` · ${t('updateDigestMissing')}` : ''}</span>
+      <span style={{ flex: 1 }} />
+      {updatePct != null && <span>{t('updateDownloading', { pct: updatePct })}</span>}
+      {updateResult!.asset?.digestPresent && (updatePct != null
+        ? <button onClick={() => desktop?.updateCancel?.()}>{t('updateCancelBtn')}</button>
+        : <button className="primary" disabled={updateBusy} onClick={downloadUpdate}>
+            {updateResult!.asset.manual ? t('updateDownloadManualBtn') : t('updateDownloadBtn')}</button>)}
+      <button onClick={() => desktop?.updateOpenPage?.()}>{t('updateOpenPage')}</button>
+      <button onClick={() => {
+        setDismissedUpdate(updateResult!.version!);
+        try { localStorage.setItem(UPDATE_DISMISSED_KEY, updateResult!.version!); } catch { /* ignore */ }
+      }}>{t('updateDismiss')}</button>
+    </div>
+  ) : null;
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileRef = useRef<File | null>(null);
   const samplesRef = useRef<{ samples: Float32Array; sampleRate: number } | null>(null);
@@ -203,7 +368,7 @@ export default function App() {
   function undo() { const prev = undoRef.current.pop(); if (!prev) return; redoRef.current.push(JSON.parse(JSON.stringify(ed))); setEd(prev); setHistTick(t => t + 1); }
   function redo() { const nxt = redoRef.current.pop(); if (!nxt) return; undoRef.current.push(JSON.parse(JSON.stringify(ed))); setEd(nxt); setHistTick(t => t + 1); }
 
-  useEffect(() => { localStorage.setItem('ph-asr-settings', JSON.stringify(asr)); }, [asr]);
+  useEffect(() => { localStorage.setItem('ph-asr-settings', JSON.stringify({ ...asr, cloudKey: '' })); }, [asr]);
   useEffect(() => { // v0.7: restore custom BGM library (IndexedDB, local only)
     listUserBgm().then(list => {
       setUserBgm(list);
@@ -215,9 +380,11 @@ export default function App() {
   }, []);
   useEffect(() => {
     localStorage.setItem('ph-local-only', JSON.stringify(localOnly));
-    desktop?.localSettingsSet?.({ ...localOnly, cloudEndpoint: asr.cloudEndpoint });
+    // Main process enforces opt-in + endpoint origin for cloud requests.
+    desktop?.localSettingsSet?.({ ...localOnly, cloudEndpoint: asr.cloudEndpoint,
+      imageGenOptIn: imgGen.enabled, imageEndpoint: imgGen.endpoint });
     if (!localOnly.cloudOptIn && asr.provider === 'cloud') setAsr(a => ({ ...a, provider: 'local' }));
-  }, [localOnly]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [localOnly, asr.cloudEndpoint, imgGen.enabled, imgGen.endpoint]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const on = () => setIsOnline(true), off = () => setIsOnline(false);
     window.addEventListener('online', on); window.addEventListener('offline', off);
@@ -509,8 +676,9 @@ export default function App() {
         const wav = encodeWav16k(samples, sampleRate);
         const ctrl = new AbortController(); asrAbortRef.current = ctrl;
         const t = await transcribeCloud({
-          endpoint: asr.cloudEndpoint, apiKey: asr.cloudKey, model: asr.cloudModel,
+          endpoint: asr.cloudEndpoint, apiKey: desktop ? '' : asr.cloudKey, model: asr.cloudModel,
           wav, mode, signal: ctrl.signal,
+          transport: desktop?.cloudAsr ? cloudTransport(jobId) : undefined,
           onStage: (stage, pct) => setAsrJob(j => ({ ...j, stage, pct })),
         });
         finishTranscript(t);
@@ -1003,10 +1171,11 @@ export default function App() {
     setNotice(t('brollApplied', { n: items.length }));
   }
   async function generateAiForBroll(item: BrollItem, inPlan: boolean) {
-    if (!imgGen.enabled || !imgGen.apiKey.trim()) { setNotice(t('imgGenPending')); return; }
+    if (!imgGen.enabled || !imageKeyReady) { setNotice(t('imgGenPending')); return; }
     setImgGenBusy(item.id); setNotice(t('imgGenGenerating'));
     try {
-      const url = await generateImage(imgGen, item.prompt);
+      const url = await generateImage(imgGen, item.prompt, fetch,
+        desktop?.imageGen ? (req) => desktop.imageGen!({ jobId: uid(), ...req }) : undefined);
       const done = { ...item, imageUrl: url, source: 'ai' as const };
       setMedia(prev => [...prev, { id: uid(), name: `AI ${item.label}`, url, kind: 'image',
         category: 'Cinematic', keywords: item.theme }]);
@@ -1408,8 +1577,9 @@ export default function App() {
           const wav = encodeWav16k(samples, sampleRate);
           const ac = new AbortController(); batchAbortRef.current = ac;
           tr = await transcribeCloud({
-            endpoint: asr.cloudEndpoint, apiKey: asr.cloudKey, model: r.asrModel, wav, mode,
+            endpoint: asr.cloudEndpoint, apiKey: desktop ? '' : asr.cloudKey, model: r.asrModel, wav, mode,
             signal: ac.signal,
+            transport: desktop?.cloudAsr ? cloudTransport(uid()) : undefined,
             onStage: (_stage, pct) => batchEvent(item.id, { type: 'progress', pct: 15 + Math.round(pct * 0.3) }),
           });
         } else {
@@ -1528,6 +1698,7 @@ export default function App() {
       <span className="badge">{localOnly.localOnly ? t('offlineBadge') : (isOnline ? t('onlineBadge') : t('offlineBadge'))}</span><span style={{ flex: 1 }} />
       {langSwitcher}
       <button onClick={() => setView('settings')}>{t('settings')}</button></div>
+    {updateBanner}
     <div className="home">
       <div className="hero"><h1>{t('heroTitle')}</h1>
         <p>{t('heroBody')}</p></div>
@@ -1545,6 +1716,7 @@ export default function App() {
 
   if (view === 'settings') return (<div>
     <div className="topbar"><button onClick={() => setView('home')}>{t('backHome')}</button><span className="logo">{t('appName')}</span><span className="muted">{t('settings')}</span><span style={{ flex: 1 }} />{langSwitcher}</div>
+    {updateBanner}
     <div className="home">
       <h3>{t('language')}</h3>
       <div className="row">{langSwitcher}
@@ -1557,6 +1729,27 @@ export default function App() {
         <span className="badge">{localOnly.localOnly ? t('offlineBadge') : (isOnline ? t('onlineBadge') : t('offlineBadge'))}</span>
         {appInfo && <span className="muted">{appInfo.portable ? t('portableMode') : t('installedMode')}</span>}
       </div>
+      <h3>{t('updateTitle')}</h3>
+      <p className="muted">{t('updateBody')}</p>
+      {!desktop ? <p className="muted">{t('updateDesktopOnly')}</p> : <div>
+        <div className="row">
+          <span className="muted">{t('updateCurrent', { version: appInfo?.version || updateResult?.currentVersion || '—' })}</span>
+          <button disabled={updateBusy} onClick={() => checkUpdate(true)}>{t('updateCheckBtn')}</button>
+          {updateResult?.updateAvailable && updateResult.asset?.digestPresent && updatePct == null &&
+            <button className="primary" disabled={updateBusy} onClick={downloadUpdate}>
+              {updateResult.asset.manual ? t('updateDownloadManualBtn') : t('updateDownloadBtn')} v{updateResult.version}</button>}
+          {updatePct != null && <>
+            <span>{t('updateDownloading', { pct: updatePct })}</span>
+            <button onClick={() => desktop.updateCancel?.()}>{t('updateCancelBtn')}</button></>}
+          <button onClick={() => desktop.updateOpenPage?.()}>{t('updateOpenPage')}</button>
+        </div>
+        <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <input type="checkbox" checked={autoUpdate} onChange={e => {
+            setAutoUpdate(e.target.checked); saveAutoUpdateCheck(e.target.checked);
+          }} />
+          {t('updateAutoLabel')}</label>
+        {updateMsg && <p className="muted">{updateMsg}</p>}
+      </div>}
       <h3>{t('modelMgrTitle')}</h3>
       <p className="muted">{t('modelMgrBody')}</p>
       {!desktop ? <p className="muted">{t('modelMgrDesktopOnly')}</p> : <div>
@@ -1630,9 +1823,22 @@ export default function App() {
             onChange={e => setAsr({ ...asr, cloudEndpoint: e.target.value })} /></label>
           <label>{t('model')}<input style={{ width: 160 }} value={asr.cloudModel}
             onChange={e => setAsr({ ...asr, cloudModel: e.target.value })} /></label>
-          <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={asr.cloudKey}
-            onChange={e => setAsr({ ...asr, cloudKey: e.target.value })} /></label>
+          {desktop
+            ? <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={cloudKeyDraft}
+                placeholder={secretStatus?.has.cloudAsr ? t('secretPlaceholderSaved') : t('secretPlaceholderNew')}
+                onChange={e => setCloudKeyDraft(e.target.value)} /></label>
+            : <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={asr.cloudKey}
+                onChange={e => setAsr({ ...asr, cloudKey: e.target.value })} /></label>}
+          {desktop && <>
+            <button disabled={!cloudKeyDraft.trim() || secretStatus?.available === false}
+              onClick={() => saveSecret('cloudAsr', cloudKeyDraft, () => setCloudKeyDraft(''))}>{t('secretSave')}</button>
+            {secretStatus?.has.cloudAsr && <button onClick={() => clearSecret('cloudAsr')}>{t('secretClear')}</button>}
+            <span className="badge">{secretStatus?.has.cloudAsr ? t('secretSaved') : t('secretNotSaved')}</span>
+          </>}
         </div>
+        {desktop && secretStatus?.available === false && <p className="muted">{t('secretUnavailable')}</p>}
+        {legacySecretWarn && <p className="muted">{t('secretLegacyWarn')}</p>}
+        {!desktop && <p className="muted">{t('secretBrowserNote')}</p>}
         <p className="muted">{t('cloudPrivacy')}</p>
       </div>}
       <h3>{t('imgGenTitle')}</h3>
@@ -1641,19 +1847,32 @@ export default function App() {
         {imgGen.enabled
           ? <button onClick={() => setImgGen({ ...imgGen, enabled: false })}>{t('imgGenDisable')}</button>
           : <button onClick={() => { if (window.confirm(t('imgGenWarn'))) setImgGen({ ...imgGen, enabled: true }); }}>{t('imgGenEnable')}</button>}
-        {!imgGen.apiKey.trim() && <span className="badge warn">{t('imgGenPending')}</span>}
+        {!imageKeyReady && <span className="badge warn">{t('imgGenPending')}</span>}
       </div>
       {imgGen.enabled && <div className="row">
         <label>{t('imgEndpoint')}<input style={{ width: 380 }} value={imgGen.endpoint}
           onChange={e => setImgGen({ ...imgGen, endpoint: e.target.value })} /></label>
         <label>{t('model')}<input style={{ width: 160 }} value={imgGen.model}
           onChange={e => setImgGen({ ...imgGen, model: e.target.value })} /></label>
-        <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={imgGen.apiKey}
-          onChange={e => setImgGen({ ...imgGen, apiKey: e.target.value })} /></label>
+        {desktop
+          ? <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={imageKeyDraft}
+              placeholder={secretStatus?.has.imageGen ? t('secretPlaceholderSaved') : t('secretPlaceholderNew')}
+              onChange={e => setImageKeyDraft(e.target.value)} /></label>
+          : <label>{t('apiKey')}<input type="password" style={{ width: 240 }} value={imgGen.apiKey}
+              onChange={e => setImgGen({ ...imgGen, apiKey: e.target.value })} /></label>}
+        {desktop && <>
+          <button disabled={!imageKeyDraft.trim() || secretStatus?.available === false}
+            onClick={() => saveSecret('imageGen', imageKeyDraft, () => setImageKeyDraft(''))}>{t('secretSave')}</button>
+          {secretStatus?.has.imageGen && <button onClick={() => clearSecret('imageGen')}>{t('secretClear')}</button>}
+          <span className="badge">{secretStatus?.has.imageGen ? t('secretSaved') : t('secretNotSaved')}</span>
+        </>}
       </div>}
+      {imgGen.enabled && desktop && secretStatus?.available === false &&
+        <p className="muted">{t('secretUnavailable')}</p>}
+      {imgGen.enabled && !desktop && <p className="muted">{t('secretBrowserNote')}</p>}
       <h3>{t('storage')}</h3>
       <p className="muted">{t('storageBody')}</p>
-      <button onClick={() => { localStorage.removeItem('ph-autosave'); localStorage.removeItem('ph-projects'); setProjects([]); setNotice(t('localDataCleared')); }}>{t('clearLocalData')}</button>
+      <button onClick={() => { localStorage.removeItem('ph-autosave'); localStorage.removeItem('ph-projects'); localStorage.removeItem('ph-asr-key'); setProjects([]); setNotice(t('localDataCleared')); }}>{t('clearLocalData')}</button>
       {notice && <p className="muted">{notice}</p>}
     </div></div>);
 
@@ -1671,6 +1890,7 @@ export default function App() {
         <span style={{ flex: 1 }} />{langSwitcher}
         <button onClick={() => setView('settings')}>{t('settings')}</button>
       </div>
+      {updateBanner}
       <div className="batch-layout">
         <div className="batch-main">
           <p className="muted batch-note">{t('batchHonestNote')}</p>
@@ -1872,6 +2092,7 @@ export default function App() {
       {langSwitcher}
       <button className="primary" onClick={() => setRightTab('Export')}>{t('exportBtn')}</button>
     </div>
+    {updateBanner}
     <div className="editor">
       <div className="work">
         <div className="panel">

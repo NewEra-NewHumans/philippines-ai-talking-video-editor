@@ -1,0 +1,40 @@
+{
+  "name": "philippines-ai-talking-video-editor-mobile",
+  "version": "0.7.1",
+  "private": true,
+  "type": "module",
+  "description": "菲律宾AI真人口播剪辑 Android/iOS 移动版 (Capacitor + React + TypeScript)，纯本地运行、不上传云端。",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "cap:android": "npm run build && npx cap sync android && npm run icons",
+    "cap:ios": "npm run build && npx cap sync ios && npm run icons",
+    "cap:sync": "npm run build && npx cap sync",
+    "dev": "vite --host",
+    "icons": "node scripts/generate-icons.mjs",
+    "preview": "vite preview --host",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/filesystem": "9.0.0",
+    "@capacitor/ios": "9.2.0",
+    "@capacitor/share": "9.0.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.2.0",
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@vitejs/plugin-react": "4.7.0",
+    "sharp": "0.35.6",
+    "typescript": "5.6.3",
+    "vite": "6.4.6",
+    "vitest": "3.2.7"
+  }
+}

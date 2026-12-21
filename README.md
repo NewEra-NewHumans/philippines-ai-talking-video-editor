@@ -4,17 +4,20 @@
 Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，
 **全部本地运行，不上传云端**。
 
-![version](https://img.shields.io/badge/version-0.7.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
+![version](https://img.shields.io/badge/version-0.7.1-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
 
 ## 🔒 本地优先，隐私第一
 
-- 视频、音频、字幕**永不离开这台电脑**；无遥测、无统计、无更新检查
+- 视频、音频、字幕**永不离开这台电脑**；无遥测、无统计。v0.7.1 起有**联网自动更新检查**（只向本仓库 GitHub 查版本号，可在设置关闭；发现新版只提示、你确认后才下载，下载包做 SHA256 校验；视频与模型仍纯本地）
 - Whisper 模型在软件内**下载一次到本地文件夹**，之后完全离线识别，绝不静默重下
-- 桌面版拦截一切外部网络请求，唯一例外是你主动下载模型时连接 Hugging Face
+- 桌面版拦截一切外部网络请求，例外只有三处：你主动下载模型时连接 Hugging Face、更新检查/下载时连接 GitHub、你手动开启云端 ASR/生图时连接你自己填的接口
 - 云端 ASR 默认关闭并隐藏，需主动开启（开启时有明确上传警告）
 - MediaPipe 抠像/人脸模型与 FFmpeg 均已打包在软件内，不走 CDN
 
 ## ✨ 功能
+
+- **🔄 联网自动更新（v0.7.1）**：启动后自动查本仓库 GitHub Release（设置可关），新版横幅提示，确认后下载对应平台包并校验 SHA256；Windows 安装版校验后启动安装向导，免安装版/macOS 未签名版提示手动替换/安装。这一版需手动装一次，更新全流程从下一版起验证
+- **📱 Android / iOS 移动版（v0.7.1）**：触屏五页签（导入预览、气口检测剪切、字幕 SRT 导入编辑、标题库挑选上屏、BGM、导出 MP4/WebM）；移动端本地语音识别**待接入**，可用桌面版生成 SRT 导入。Android APK 为 debug 签名可侧载（非商店签名）；iOS 为未签名包，无 Apple Developer 账号普通 iPhone 装不上（见下载说明）
 
 - **🎵 背景音乐库（v0.7）**：自带 14 首程序合成 BGM 按情绪分类（宁静/励志/
   温暖/庄重/喜乐/夜晚/希望/祷告，无版权），试听、循环垫底整条、音量/淡入
@@ -60,7 +63,7 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 
 👉 **[前往 Releases 页面下载最新版](https://github.com/NewEra-NewHumans/philippines-ai-talking-video-editor/releases/latest)**
 
-每个 Release 共 6 个包文件，按你的系统选一个下载即可。功能完全一样，区别只是安装方式。
+每个 Release 共 8 个包文件：桌面 6 个（Windows 安装/免安装、macOS arm64/x64 安装/免安装）+ Android APK + iOS 未签名包。按你的系统选一个下载即可。
 
 ### Windows
 
@@ -101,7 +104,15 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 - Mac 看芯片选 arm64 或 x64，长期用选 dmg 安装版，先试试选 zip 免安装版。
 - 四种包功能、模型、离线能力完全一致。
 
-完整说明见 [下载安装说明.md](下载安装说明.md) 与 [本地部署说明.md](本地部署说明.md)。
+### Android
+
+下载 `philippines-ai-talking-editor-{版本}-android.apk`，传到手机打开安装；首次需在系统设置允许浏览器/文件管理器「安装未知应用」。APK 为 debug 签名（可侧载、非商店签名，更新时覆盖安装即可）。移动版纯本地运行不上传；本地语音识别待接入，字幕用桌面版生成 SRT 导入，或在手机上手动加字幕；导出为实时渲染（时长约等于成片时长），格式 MP4 优先、WebM 兜底，界面会如实标注。
+
+### iOS（未签名，普通 iPhone 装不上）
+
+`philippines-ai-talking-editor-{版本}-ios-unsigned.zip` 是 CI 编译验证用的未签名包。**没有 Apple Developer 账号（$99/年）和签名，普通 iPhone 无法直接安装**；要上 TestFlight/上架需开发者账号签名后分发。请勿把未签名包当可安装包转发。
+
+完整说明见 [下载安装说明.md](下载安装说明.md)、[mobile/README.md](mobile/README.md) 与 [本地部署说明.md](本地部署说明.md)。
 
 
 ## 🚀 快速开始
@@ -137,7 +148,7 @@ npm test           # 单元测试
 npm run electron   # 桌面版（先 build）
 ```
 
-本地识别（开发模式）：`py -m pip install faster-whisper av==12.3.0`
+本地识别（开发模式）：`py -m pip install -r sidecar/requirements.txt`（faster-whisper==1.2.1、av==12.3.0 已锁定）
 （av 必须锁定 12.3.0，新版与 faster-whisper 1.2.1 不兼容）。
 
 ### 打包四种版本
@@ -145,9 +156,10 @@ npm run electron   # 桌面版（先 build）
 - Windows：双击 `build-windows.bat` → `release/` 出 NSIS 安装版 + 免安装版
 - macOS：`./build-macos.sh` → `release/` 出 DMG + ZIP（arm64 + x64）
 - 无双系统：GitHub Actions 工作流 `.github/workflows/release.yml`
-  在 windows-latest + macos-latest 上构建全部四种产物，并自动发布到
-  GitHub Releases（Actions 页手动 Run workflow 填版本号，或推 `v*` 标签；
-  Release 已存在则覆盖资产更新）
+  在 windows/macos/ubuntu runner 上构建桌面四种产物 + Android APK + iOS
+  未签名包，并自动发布到 GitHub Releases（Actions 页手动 Run workflow
+  填版本号，或推 `v*` 标签；Release 已存在则覆盖资产更新）。移动端开发
+  见 [mobile/README.md](mobile/README.md)（Node ≥24）
 
 ASR sidecar 用 PyInstaller 打成单文件二进制随包分发（`sidecar/asr_sidecar.spec`），
 用户无需安装 Python；FFmpeg 用 ffmpeg-static 按平台打包（GPL 许可证随包附带）。
@@ -165,7 +177,8 @@ sidecar/        faster-whisper ASR 辅助程序（Python + PyInstaller spec）
 public/mediapipe/  内置抠像/人脸模型与 WASM（Apache-2.0，离线）
 build/          图标、macOS entitlements
 tests/          vitest 单元测试
-.github/workflows/release.yml  四产物 CI 构建
+mobile/         Android/iOS 移动版（Capacitor + React，含原生工程与测试）
+.github/workflows/release.yml  桌面+移动 CI 构建
 本地部署说明.md  本地部署、隐私与构建细节
 ```
 
@@ -175,7 +188,8 @@ tests/          vitest 单元测试
 - AI 分割/人脸检测、批量导出等需在真实桌面环境实测（开发机为无屏 Linux）
 - Cebuano / Ilocano / Hiligaynon：Whisper 无官方支持，实验性标注
 - 呼吸声检测、AI 音效匹配、Filipino 界面：待接入，界面明确标注
-- 未做代码签名/公证（配置占位已备，正式分发需证书与 Apple 开发者账号）
+- 未做代码签名/公证（正式分发需证书与 Apple 开发者账号）；Android 为 debug 签名、iOS 未签名装不上真机
+- 移动端本地 ASR 待接入；移动端导出真机效果待实测
 
 ## 📄 许可证
 

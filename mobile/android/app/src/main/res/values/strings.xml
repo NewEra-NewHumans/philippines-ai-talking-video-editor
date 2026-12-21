@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">菲律宾AI真人口播剪辑</string>
+    <string name="title_activity_main">菲律宾AI真人口播剪辑</string>
+    <string name="package_name">ph.aitalking.editor</string>
+    <string name="custom_url_scheme">ph.aitalking.editor</string>
+</resources>

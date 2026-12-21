@@ -3,7 +3,9 @@
  *
  * The app is local-first by DEFAULT:
  *  - Cloud ASR is hidden behind an explicit opt-in toggle (default OFF).
- *  - No telemetry, no analytics, no update checks.
+ *  - No telemetry, no analytics. Update checks (v0.7.1) go only to the
+ *    user's own GitHub releases, from the main process, and downloading a
+ *    package always needs an explicit click (see src/lib/update.ts).
  *  - Electron's network guard (electron/main.cjs) cancels every external
  *    request except user-initiated model downloads from the allowlisted
  *    model hosts below, and only while a download is in progress.
@@ -82,6 +84,22 @@ export function isModelDownloadHost(hostname: string): boolean {
     || h === 'hf.co' || h.endsWith('.hf.co');
 }
 
+/** Exact GitHub hosts the in-app update flow may contact (v0.7.1). Exact
+ *  match only — api.github.com.evil.com and friends must never pass. The
+ *  actual update requests are made by the Electron main process; this rule
+ *  only opens the renderer guard for GETs to these hosts while an update
+ *  check/download is actively running. Mirrored in electron/update.cjs. */
+export const UPDATE_HOSTS = [
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+] as const;
+
+export function isUpdateHost(hostname: string): boolean {
+  return (UPDATE_HOSTS as readonly string[]).includes(String(hostname || '').toLowerCase());
+}
+
 export interface NetworkDecisionInput {
   url: string;
   /** Local-only mode master switch (default true). */
@@ -94,6 +112,8 @@ export interface NetworkDecisionInput {
   cloudEndpoint?: string;
   /** True only in Vite dev mode; packaged builds must not reach localhost services. */
   devServer?: boolean;
+  /** True only while the main-process update check/download is running. */
+  updateActive?: boolean;
 }
 
 /** Cloud ASR endpoint must be HTTPS (API key + audio); http only for localhost dev. */
@@ -128,6 +148,7 @@ export function isNetworkAllowed(input: NetworkDecisionInput): boolean {
       && u.origin === new URL(input.cloudEndpoint).origin);
   }
   if (input.modelDownloadActive && isModelDownloadHost(u.hostname)) return true;
+  if (input.updateActive && isUpdateHost(u.hostname)) return true;
   if (input.cloudOptIn && input.cloudEndpoint && isValidCloudEndpoint(input.cloudEndpoint)) {
     try { return u.origin === new URL(input.cloudEndpoint).origin; } catch { return false; }
   }

@@ -1,5 +1,10 @@
 # Local ASR sidecar dependencies.
-# Verified 2026-12-14: av>=14 breaks faster-whisper 1.2.1 audio decoding
-# ("open() got an unexpected keyword argument 'metadata_errors'"), so av is pinned.
-faster-whisper>=1.0,<2
+# Verified 2026-12-14/21: faster-whisper 1.2.1 + av 12.3.0 is the tested
+# combination (av>=14 breaks faster-whisper 1.2.1 audio decoding:
+# "open() got an unexpected keyword argument 'metadata_errors'").
+# Both are pinned exactly so a fresh install cannot silently drift to an
+# untested combination. Transitive deps (ctranslate2, tokenizers, onnxruntime)
+# are still resolved by pip — a full lockfile is 待确认 (needs per-platform
+# resolution for Windows/macOS packaging).
+faster-whisper==1.2.1
 av==12.3.0
