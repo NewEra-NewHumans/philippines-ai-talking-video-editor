@@ -1,8 +1,9 @@
-name: Build desktop releases (Windows + macOS)
-# Builds all 4 package types on GitHub runners and publishes them to a
-# GitHub Release — no need to own both machines.
-# Trigger: push a tag like v0.5.1, or run manually from the Actions tab
-# and fill in the version (defaults to v0.5.1).
+name: Build releases (Windows + macOS + Android + iOS)
+# Builds desktop 6 packages + Android APK (debug-signed, sideloadable) +
+# iOS unsigned build (compile verification only; needs an Apple Developer
+# account to install) and publishes them to a GitHub Release.
+# Trigger: Actions tab Run workflow (default v0.7.1) or push a v* tag.
+# All actions are pinned to verified full commit SHAs (tag in comment).
 permissions:
   contents: read
 on:
@@ -11,157 +12,248 @@ on:
       version:
         description: "Release 版本（格式 vX.Y.Z）"
         required: true
-        default: "v0.7.0"
+        default: "v0.7.1"
         type: string
   push:
     tags: ["v*"]
 jobs:
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - run: npm ci
-      # Binary assets (MediaPipe WASM/models + icons) are not in Git;
-      # fetch/generate them (SHA-256 verified) before packaging.
-      - run: npm run prebuild-assets
-      - run: python -m pip install "faster-whisper>=1.0,<2" av==12.3.0 pyinstaller
-      - run: python -m PyInstaller sidecar/asr_sidecar.spec --distpath sidecar/dist --workpath build/pyinstaller --noconfirm
-      - run: npm run build
-      - run: npx electron-builder --win nsis portable --x64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-installer-and-portable
-          path: release/*.exe
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
-      - run: npm ci
-      # Binary assets (MediaPipe WASM/models + icons) are not in Git;
-      # fetch/generate them (SHA-256 verified) before packaging.
-      - run: npm run prebuild-assets
-      - run: python -m pip install "faster-whisper>=1.0,<2" av==12.3.0 pyinstaller
-      - run: python -m PyInstaller sidecar/asr_sidecar.spec --distpath sidecar/dist --workpath build/pyinstaller --noconfirm
-      - run: npm run build
-      - run: npx electron-builder --mac dmg zip --arm64 --x64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-dmg-and-zip
-          path: |
-            release/*.dmg
-            release/*.zip
-  release:
-    needs: [windows, macos]
+  version:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      vernum: ${{ steps.v.outputs.vernum }}
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       EVENT_NAME: ${{ github.event_name }}
       INPUT_VERSION: ${{ inputs.version }}
       REF_NAME: ${{ github.ref_name }}
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-installer-and-portable
-          path: dist/windows
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-dmg-and-zip
-          path: dist/macos
-      - name: Publish GitHub Release
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 24 }
+      - id: v
+        name: Validate version against package.json (desktop + mobile)
         run: |
           set -euo pipefail
-          # Version comes via env only (never interpolated into the script)
-          # and is format-validated before any use.
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             VERSION="$(printf %s "$INPUT_VERSION" | tr -cd 'v0-9.')"
           else
             VERSION="$REF_NAME"
           fi
           if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Invalid version format: $VERSION (expected vX.Y.Z)" >&2
-            exit 1
+            echo "Invalid version format: $VERSION (expected vX.Y.Z)" >&2; exit 1
           fi
+          VERNUM="${VERSION#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          MPKG="$(node -p "require('./mobile/package.json').version")"
+          if [ "$PKG" != "$VERNUM" ] || [ "$MPKG" != "$VERNUM" ]; then
+            echo "Version mismatch: input $VERNUM, package.json $PKG, mobile/package.json $MPKG" >&2; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "vernum=$VERNUM" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+      - run: npm test
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: { python-version: "3.12" }
+      - run: npm ci
+      # Binary assets (MediaPipe WASM/models + icons) are not in Git;
+      # fetch/generate them (SHA-256 verified) before packaging.
+      - run: npm run prebuild-assets
+      - run: python -m pip install -r sidecar/requirements.txt pyinstaller
+      - run: python -m PyInstaller sidecar/asr_sidecar.spec --distpath sidecar/dist --workpath build/pyinstaller --noconfirm
+      - run: npm run build
+      - run: npx electron-builder --win nsis portable --x64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-installer-and-portable
+          path: release/*.exe
+  macos:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: { python-version: "3.12" }
+      - run: npm ci
+      - run: npm run prebuild-assets
+      - run: python -m pip install -r sidecar/requirements.txt pyinstaller
+      - run: python -m PyInstaller sidecar/asr_sidecar.spec --distpath sidecar/dist --workpath build/pyinstaller --noconfirm
+      - run: npm run build
+      - run: npx electron-builder --mac dmg zip --arm64 --x64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-dmg-and-zip
+          path: |
+            release/*.dmg
+            release/*.zip
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERNUM: ${{ needs.version.outputs.vernum }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 24 }
+      - name: Use preinstalled JDK 21 (Capacitor 9) and Android SDK 37
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          java -version
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platforms;android-37" || echo "platform 37 install via sdkmanager failed; Gradle will retry download"
+      - name: Build mobile web assets and sync Capacitor
+        working-directory: mobile
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npx cap sync android
+          npm run icons
+      - name: Build debug APK (sideloadable, not store-signed)
+        working-directory: mobile/android
+        run: |
+          set -euo pipefail
+          # gradle-wrapper.jar is not committed (text-only repo); regenerate it.
+          gradle wrapper --gradle-version 9.8.2
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/philippines-ai-talking-editor-${VERNUM}-android.apk"
+          ls -la "$GITHUB_WORKSPACE"/*.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-apk
+          path: philippines-ai-talking-editor-*-android.apk
+  ios:
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERNUM: ${{ needs.version.outputs.vernum }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 24 }
+      - name: Build mobile web assets and sync Capacitor
+        working-directory: mobile
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npx cap sync ios
+          npm run icons
+      - name: Build unsigned iOS app (compile verification only)
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/App.app Payload/
+          zip -r "philippines-ai-talking-editor-${VERNUM}-ios-unsigned.ipa" Payload
+          cat > "iOS未签名说明.txt" <<'TXT'
+          这是未签名 iOS 包，仅供编译验证。没有 Apple Developer 账号（$99/年）和签名，
+          普通 iPhone 无法直接安装，也无法 TestFlight 分发。要上架/TestFlight 需开发者账号签名。
+          TXT
+          zip "philippines-ai-talking-editor-${VERNUM}-ios-unsigned.zip" \
+            "philippines-ai-talking-editor-${VERNUM}-ios-unsigned.ipa" "iOS未签名说明.txt"
+          cp "philippines-ai-talking-editor-${VERNUM}-ios-unsigned.zip" "$GITHUB_WORKSPACE/"
+          ls -la "$GITHUB_WORKSPACE"/*.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-unsigned
+          path: philippines-ai-talking-editor-*-ios-unsigned.zip
+  release:
+    needs: [version, windows, macos, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+      VERNUM: ${{ needs.version.outputs.vernum }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-installer-and-portable
+          path: dist/windows
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-dmg-and-zip
+          path: dist/macos
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-apk
+          path: dist/android
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ios-unsigned
+          path: dist/ios
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
           shopt -s nullglob
-          FILES=(dist/windows/*.exe dist/macos/*.dmg dist/macos/*.zip)
+          FILES=(dist/windows/*.exe dist/macos/*.dmg dist/macos/*.zip dist/android/*.apk dist/ios/*.zip)
           echo "Release $VERSION assets:"
           printf '  %s\n' "${FILES[@]}"
-          if [ "${#FILES[@]}" -lt 4 ]; then
-            echo "Expected at least 4 package files, found ${#FILES[@]}" >&2
+          if [ "${#FILES[@]}" -ne 8 ]; then
+            echo "Expected exactly 8 package files (6 desktop + APK + iOS unsigned), found ${#FILES[@]}" >&2
             exit 1
           fi
           cat > release-notes.md <<'EOF'
           # 菲律宾AI真人口播剪辑 __VERSION__
 
-          专为菲律宾真人口播创作者设计的 AI 智能剪辑桌面软件：Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，**全部本地运行，不上传云端**。
+          专为菲律宾真人口播创作者设计的 AI 智能剪辑软件：Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，**全部本地运行，不上传云端**。v0.7.1 新增桌面联网自动更新、Android 版与 iOS 工程（未签名，见下）。
 
-          ## 下载哪个包
-
-          共 6 个包文件，按你的系统选一个下载即可。功能完全一样，区别只是安装方式。
+          ## 下载哪个包（共 8 个）
 
           ### Windows
-
           | 文件 | 类型 | 适合谁 |
           |---|---|---|
-          | `菲律宾AI真人口播剪辑-Setup-__VERNUM__.exe` | **安装版** | 长期使用（推荐）。双击按向导安装，桌面和开始菜单有图标，可在系统设置里卸载 |
-          | `菲律宾AI真人口播剪辑-免安装-__VERNUM__.exe` | **免安装版** | 先试用、或放 U 盘带走。双击直接运行，不写系统目录，删掉文件即卸载 |
+          | `菲律宾AI真人口播剪辑-Setup-__VERNUM__.exe` | **安装版** | 长期使用（推荐）。双击按向导安装；以后可软件内一键升级 |
+          | `菲律宾AI真人口播剪辑-免安装-__VERNUM__.exe` | **免安装版** | 先试用。双击直接运行；升级时软件下载新版后提示手动替换 |
 
-          使用步骤：
-
-          1. 下载后双击运行。
-          2. 首次运行可能弹出 SmartScreen 蓝色提示（软件未做代码签名），点「更多信息」→「仍要运行」。
-          3. 首次用自动字幕时，软件会下载语音识别模型（默认 small，约 500 MB）到本机，下载完之后完全离线运行，视频不上传云端。
-
-          数据位置：安装版数据和模型存在系统用户目录；免安装版存在 exe 旁边的 `data` 和 `models` 文件夹，拷走整个文件夹即可迁移。
+          1. 首次运行可能弹出 SmartScreen 蓝色提示（未做代码签名），点「更多信息」→「仍要运行」。
+          2. 首次用自动字幕时下载识别模型（默认 small，约 500 MB）到本机，之后完全离线。
 
           ### macOS
+          先确认芯片：苹果菜单 →「关于本机」，Apple M 系列选 **arm64**，Intel 选 **x64**。
+          | 文件 | 类型 |
+          |---|---|
+          | `菲律宾AI真人口播剪辑-__VERNUM__-arm64.dmg` / `-x64.dmg` | **安装版** |
+          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-arm64.zip` / `-mac-x64.zip` | **免安装版** |
 
-          先确认芯片：点左上角苹果菜单 →「关于本机」，芯片写 Apple M1/M2/M3/M4 选 **arm64**，写 Intel 选 **x64**。
+          首次打开提示「无法验证开发者」（未公证）：右键应用 →「打开」，或系统设置 → 隐私与安全性 →「仍要打开」。自动更新下载校验后提示手动拖入「应用程序」替换（未签名无法静默升级）。
 
-          | 文件 | 类型 | 适合谁 |
-          |---|---|---|
-          | `菲律宾AI真人口播剪辑-__VERNUM__-arm64.dmg` | **安装版（Apple 芯片）** | M 系列 Mac 长期使用（推荐） |
-          | `菲律宾AI真人口播剪辑-__VERNUM__-x64.dmg` | **安装版（Intel 芯片）** | Intel Mac 长期使用 |
-          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-arm64.zip` | **免安装版（Apple 芯片）** | 解压即用，不装进应用程序文件夹 |
-          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-x64.zip` | **免安装版（Intel 芯片）** | 解压即用 |
+          ### Android
+          `philippines-ai-talking-editor-__VERNUM__-android.apk`：传到手机打开安装，首次需允许「安装未知应用」。debug 签名可侧载、非商店签名。触屏版含气口剪切、字幕 SRT 导入编辑、标题库、BGM、导出；**移动端本地语音识别待接入**，字幕用桌面版生成 SRT 导入。
 
-          使用步骤：
+          ### iOS（未签名，普通 iPhone 装不上）
+          `philippines-ai-talking-editor-__VERNUM__-ios-unsigned.zip` 为 CI 编译验证的未签名包。**无 Apple Developer 账号（$99/年）和签名，普通 iPhone 无法直接安装**；TestFlight/上架需开发者账号。
 
-          1. 安装版：双击 dmg，把应用图标拖进「应用程序」文件夹，再从启动台打开。
-          2. 免安装版：解压 zip，直接双击里面的应用。
-          3. 首次打开可能提示「无法验证开发者」（软件未做苹果公证）：在应用图标上**右键 →「打开」**，弹窗里再点「打开」；如果仍被拦，去「系统设置 → 隐私与安全性」底部点「仍要打开」。
-          4. 首次用自动字幕时下载识别模型到本机，之后离线运行，视频不上传云端。
-
-          ### 选哪个？一句话
-
-          - Windows 长期用 → Setup 安装版；先试试 → 免安装版。
-          - Mac 看芯片选 arm64 或 x64，长期用选 dmg 安装版，先试试选 zip 免安装版。
-          - 四种包功能、模型、离线能力完全一致。
-
-          ## 首次使用
-
-          打开软件 → 设置 → **模型管理器**，下载 **small 模型（约 490 MB，推荐默认）**，只需一次，支持暂停续传与 SHA256 校验。下载完成后识别完全离线，视频、音频、字幕永不离开这台电脑；云端识别默认关闭。
+          ## 自动更新（v0.7.1 起）
+          桌面版启动后自动查本仓库 Release（设置可关），新版横幅提示、确认后才下载并校验 SHA256；Windows 安装版校验后启动安装向导，免安装版/macOS 提示手动替换。这一版需手动装一次，自动更新全流程从下一版起验证。视频与模型仍纯本地。
 
           ## 已知限制
+          - 未做代码签名/公证；Android debug 签名；iOS 未签名装不上
+          - Taglish 识别为尽力而为，低置信度字幕标记「需检查」
+          - 移动端本地 ASR 待接入；移动端导出为实时渲染
+          - large-v3 模型建议 NVIDIA 显卡，CPU 推荐 small
 
-          - 未做代码签名/公证（见上方首次打开说明）
-          - Taglish 识别为尽力而为，低置信度字幕会标记「需检查」，请人工校对专有名词
-          - 批量导出为顺序处理，大批量耗时较长
-          - large-v3 模型建议有 NVIDIA 显卡时使用，CPU 推荐 small
-
-          详细说明见仓库 README 与《本地部署说明》。
+          详细说明见仓库 README 与《下载安装说明》。
           EOF
-          sed -i "s/__VERSION__/$VERSION/g; s/__VERNUM__/${VERSION#v}/g" release-notes.md
+          sed -i "s/__VERSION__/$VERSION/g; s/__VERNUM__/$VERNUM/g" release-notes.md
           TITLE="菲律宾AI真人口播剪辑 $VERSION"
           if gh release view "$VERSION" >/dev/null 2>&1; then
             echo "Release $VERSION exists — updating notes and overwriting assets."
