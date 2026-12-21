@@ -23,16 +23,16 @@ export type TitleType =
   | 'question' | 'number' | 'warning' | 'promise'
   | 'testimony' | 'command' | 'verse';
 
-export interface TitleTypeInfo { id: TitleType; labelZh: string; labelEn: string }
+export interface TitleTypeInfo { id: TitleType; labelZh: string; labelEn: string; labelFil: string }
 
 export const TITLE_TYPES: TitleTypeInfo[] = [
-  { id: 'question', labelZh: '疑问式', labelEn: 'Question' },
-  { id: 'number', labelZh: '数字式', labelEn: 'Number List' },
-  { id: 'warning', labelZh: '警告式', labelEn: 'Warning' },
-  { id: 'promise', labelZh: '应许式', labelEn: 'Promise' },
-  { id: 'testimony', labelZh: '见证式', labelEn: 'Testimony' },
-  { id: 'command', labelZh: '命令式', labelEn: 'Call to Action' },
-  { id: 'verse', labelZh: '经文式', labelEn: 'Verse' },
+  { id: 'question', labelZh: '疑问式', labelEn: 'Question', labelFil: 'Tanong' },
+  { id: 'number', labelZh: '数字式', labelEn: 'Number List', labelFil: 'Listahan ng Bilang' },
+  { id: 'warning', labelZh: '警告式', labelEn: 'Warning', labelFil: 'Babala' },
+  { id: 'promise', labelZh: '应许式', labelEn: 'Promise', labelFil: 'Pangako' },
+  { id: 'testimony', labelZh: '见证式', labelEn: 'Testimony', labelFil: 'Patotoo' },
+  { id: 'command', labelZh: '命令式', labelEn: 'Call to Action', labelFil: 'Panawagan' },
+  { id: 'verse', labelZh: '经文式', labelEn: 'Verse', labelFil: 'Talata' },
 ];
 
 const TITLE_TYPE_IDS = new Set<string>(TITLE_TYPES.map(t => t.id));
@@ -46,6 +46,7 @@ export interface TitleStyle {
   id: string;
   nameZh: string;
   nameEn: string;
+  nameFil: string;
   category: string;
   decoration: TitleDecoration;
   textColor: string;
@@ -57,22 +58,22 @@ export interface TitleStyle {
 }
 
 export const TITLE_STYLES: TitleStyle[] = [
-  { id: 'blue-banner-yellow', nameZh: '蓝横幅黄字', nameEn: 'Blue Banner Yellow', category: '横幅', decoration: 'banner', textColor: '#ffe600', highlightColor: '#ff3b30', accentColor: '#ffffff', strokeColor: '#0b2a5b', bannerColor: '#1565c0', fontWeight: 900 },
-  { id: 'red-ribbon-white', nameZh: '红缎带白字', nameEn: 'Red Ribbon White', category: '缎带', decoration: 'ribbon', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#ffd54f', strokeColor: '#7f0000', bannerColor: '#c62828', fontWeight: 900 },
-  { id: 'cloud-gold', nameZh: '云光金字', nameEn: 'Cloud Light Gold', category: '云光', decoration: 'cloud', textColor: '#ffffff', highlightColor: '#ffd700', accentColor: '#fff9c4', strokeColor: '#01579b', bannerColor: '#29b6f6', fontWeight: 900 },
-  { id: 'flame-warning', nameZh: '火焰警示', nameEn: 'Flame Warning', category: '火焰', decoration: 'flame', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#ff9800', strokeColor: '#4a0000', bannerColor: '#b71c1c', fontWeight: 900 },
-  { id: 'bible-solemn', nameZh: '圣经庄重', nameEn: 'Bible Solemn', category: '圣经', decoration: 'bible', textColor: '#fffde7', highlightColor: '#ffd54f', accentColor: '#d7ccc8', strokeColor: '#3e2723', bannerColor: '#5d4037', fontWeight: 800 },
-  { id: 'pink-card', nameZh: '粉色卡片', nameEn: 'Pink Card', category: '卡片', decoration: 'banner', textColor: '#880e4f', highlightColor: '#d81b60', accentColor: '#f48fb1', strokeColor: '#ffffff', bannerColor: '#fce4ec', fontWeight: 800 },
-  { id: 'rays-glory', nameZh: '光芒荣耀', nameEn: 'Rays of Glory', category: '光芒', decoration: 'rays', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#fff59d', strokeColor: '#e65100', bannerColor: '#fb8c00', fontWeight: 900 },
-  { id: 'purple-banner', nameZh: '紫横幅白字', nameEn: 'Purple Banner', category: '横幅', decoration: 'banner', textColor: '#ffffff', highlightColor: '#ffeb3b', accentColor: '#ce93d8', strokeColor: '#311b92', bannerColor: '#6a1b9a', fontWeight: 900 },
-  { id: 'green-ribbon', nameZh: '绿缎带黄字', nameEn: 'Green Ribbon', category: '缎带', decoration: 'ribbon', textColor: '#fffde7', highlightColor: '#ffee58', accentColor: '#a5d6a7', strokeColor: '#1b5e20', bannerColor: '#2e7d32', fontWeight: 900 },
-  { id: 'plain-white-bold', nameZh: '简约白粗字', nameEn: 'Plain White Bold', category: '简约', decoration: 'plain', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#ff5252', strokeColor: '#000000', bannerColor: '#000000', fontWeight: 900 },
-  { id: 'plain-yellow-black', nameZh: '黄字黑边', nameEn: 'Yellow Black Outline', category: '简约', decoration: 'plain', textColor: '#ffe600', highlightColor: '#ff1744', accentColor: '#ffffff', strokeColor: '#000000', bannerColor: '#000000', fontWeight: 900 },
-  { id: 'cloud-white', nameZh: '云光白字', nameEn: 'Cloud White', category: '云光', decoration: 'cloud', textColor: '#ffffff', highlightColor: '#ffeb3b', accentColor: '#b3e5fc', strokeColor: '#0277bd', bannerColor: '#81d4fa', fontWeight: 900 },
-  { id: 'flame-orange', nameZh: '火焰橙字', nameEn: 'Flame Orange', category: '火焰', decoration: 'flame', textColor: '#fff3e0', highlightColor: '#ffea00', accentColor: '#ff6d00', strokeColor: '#bf360c', bannerColor: '#e65100', fontWeight: 900 },
-  { id: 'bible-gold', nameZh: '圣经金边', nameEn: 'Bible Gold Edge', category: '圣经', decoration: 'bible', textColor: '#ffe082', highlightColor: '#ffffff', accentColor: '#ffca28', strokeColor: '#4e342e', bannerColor: '#4e342e', fontWeight: 800 },
-  { id: 'pink-ribbon', nameZh: '粉缎带白字', nameEn: 'Pink Ribbon', category: '缎带', decoration: 'ribbon', textColor: '#ffffff', highlightColor: '#fff176', accentColor: '#f8bbd0', strokeColor: '#880e4f', bannerColor: '#ec407a', fontWeight: 900 },
-  { id: 'teal-banner', nameZh: '青横幅黄字', nameEn: 'Teal Banner Yellow', category: '横幅', decoration: 'banner', textColor: '#ffff8d', highlightColor: '#ff5252', accentColor: '#80cbc4', strokeColor: '#004d40', bannerColor: '#00897b', fontWeight: 900 },
+  { id: 'blue-banner-yellow', nameZh: '蓝横幅黄字', nameEn: 'Blue Banner Yellow', nameFil: 'Asul na Banner Dilaw', category: '横幅', decoration: 'banner', textColor: '#ffe600', highlightColor: '#ff3b30', accentColor: '#ffffff', strokeColor: '#0b2a5b', bannerColor: '#1565c0', fontWeight: 900 },
+  { id: 'red-ribbon-white', nameZh: '红缎带白字', nameEn: 'Red Ribbon White', nameFil: 'Pulang Ribbon Puti', category: '缎带', decoration: 'ribbon', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#ffd54f', strokeColor: '#7f0000', bannerColor: '#c62828', fontWeight: 900 },
+  { id: 'cloud-gold', nameZh: '云光金字', nameEn: 'Cloud Light Gold', nameFil: 'Ulap Liwanag Ginto', category: '云光', decoration: 'cloud', textColor: '#ffffff', highlightColor: '#ffd700', accentColor: '#fff9c4', strokeColor: '#01579b', bannerColor: '#29b6f6', fontWeight: 900 },
+  { id: 'flame-warning', nameZh: '火焰警示', nameEn: 'Flame Warning', nameFil: 'Apoy Babala', category: '火焰', decoration: 'flame', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#ff9800', strokeColor: '#4a0000', bannerColor: '#b71c1c', fontWeight: 900 },
+  { id: 'bible-solemn', nameZh: '圣经庄重', nameEn: 'Bible Solemn', nameFil: 'Bibliya Mataimtim', category: '圣经', decoration: 'bible', textColor: '#fffde7', highlightColor: '#ffd54f', accentColor: '#d7ccc8', strokeColor: '#3e2723', bannerColor: '#5d4037', fontWeight: 800 },
+  { id: 'pink-card', nameZh: '粉色卡片', nameEn: 'Pink Card', nameFil: 'Pink na Card', category: '卡片', decoration: 'banner', textColor: '#880e4f', highlightColor: '#d81b60', accentColor: '#f48fb1', strokeColor: '#ffffff', bannerColor: '#fce4ec', fontWeight: 800 },
+  { id: 'rays-glory', nameZh: '光芒荣耀', nameEn: 'Rays of Glory', nameFil: 'Sinag ng Kaluwalhatian', category: '光芒', decoration: 'rays', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#fff59d', strokeColor: '#e65100', bannerColor: '#fb8c00', fontWeight: 900 },
+  { id: 'purple-banner', nameZh: '紫横幅白字', nameEn: 'Purple Banner', nameFil: 'Lilang Banner', category: '横幅', decoration: 'banner', textColor: '#ffffff', highlightColor: '#ffeb3b', accentColor: '#ce93d8', strokeColor: '#311b92', bannerColor: '#6a1b9a', fontWeight: 900 },
+  { id: 'green-ribbon', nameZh: '绿缎带黄字', nameEn: 'Green Ribbon', nameFil: 'Berdeng Ribbon', category: '缎带', decoration: 'ribbon', textColor: '#fffde7', highlightColor: '#ffee58', accentColor: '#a5d6a7', strokeColor: '#1b5e20', bannerColor: '#2e7d32', fontWeight: 900 },
+  { id: 'plain-white-bold', nameZh: '简约白粗字', nameEn: 'Plain White Bold', nameFil: 'Simpleng Puti Bold', category: '简约', decoration: 'plain', textColor: '#ffffff', highlightColor: '#ffe600', accentColor: '#ff5252', strokeColor: '#000000', bannerColor: '#000000', fontWeight: 900 },
+  { id: 'plain-yellow-black', nameZh: '黄字黑边', nameEn: 'Yellow Black Outline', nameFil: 'Dilaw Itim Outline', category: '简约', decoration: 'plain', textColor: '#ffe600', highlightColor: '#ff1744', accentColor: '#ffffff', strokeColor: '#000000', bannerColor: '#000000', fontWeight: 900 },
+  { id: 'cloud-white', nameZh: '云光白字', nameEn: 'Cloud White', nameFil: 'Ulap Puti', category: '云光', decoration: 'cloud', textColor: '#ffffff', highlightColor: '#ffeb3b', accentColor: '#b3e5fc', strokeColor: '#0277bd', bannerColor: '#81d4fa', fontWeight: 900 },
+  { id: 'flame-orange', nameZh: '火焰橙字', nameEn: 'Flame Orange', nameFil: 'Apoy Kahel', category: '火焰', decoration: 'flame', textColor: '#fff3e0', highlightColor: '#ffea00', accentColor: '#ff6d00', strokeColor: '#bf360c', bannerColor: '#e65100', fontWeight: 900 },
+  { id: 'bible-gold', nameZh: '圣经金边', nameEn: 'Bible Gold Edge', nameFil: 'Bibliya Gintong Gilid', category: '圣经', decoration: 'bible', textColor: '#ffe082', highlightColor: '#ffffff', accentColor: '#ffca28', strokeColor: '#4e342e', bannerColor: '#4e342e', fontWeight: 800 },
+  { id: 'pink-ribbon', nameZh: '粉缎带白字', nameEn: 'Pink Ribbon', nameFil: 'Pink na Ribbon', category: '缎带', decoration: 'ribbon', textColor: '#ffffff', highlightColor: '#fff176', accentColor: '#f8bbd0', strokeColor: '#880e4f', bannerColor: '#ec407a', fontWeight: 900 },
+  { id: 'teal-banner', nameZh: '青横幅黄字', nameEn: 'Teal Banner Yellow', nameFil: 'Teal Banner Dilaw', category: '横幅', decoration: 'banner', textColor: '#ffff8d', highlightColor: '#ff5252', accentColor: '#80cbc4', strokeColor: '#004d40', bannerColor: '#00897b', fontWeight: 900 },
 ];
 
 /* ---------------- 海量文案库（句式 × 主题词组合） ---------------- */
@@ -252,6 +253,23 @@ const CATEGORY_DEFS: CategoryDef[] = [
 ];
 
 export const TITLE_CATEGORIES: string[] = CATEGORY_DEFS.map(d => d.category);
+/** Trilingual display labels for the (Chinese-keyed) title categories. */
+export const TITLE_CATEGORY_LABELS: Record<string, { en: string; fil: string }> = {
+  '祷告': { en: 'Prayer', fil: 'Panalangin' },
+  '信心': { en: 'Faith', fil: 'Pananampalataya' },
+  '苦难安慰': { en: 'Comfort in Suffering', fil: 'Aliw sa Pagdurusa' },
+  '家庭': { en: 'Family', fil: 'Pamilya' },
+  '感恩': { en: 'Gratitude', fil: 'Pasasalamat' },
+  '警告悔改': { en: 'Warning & Repentance', fil: 'Babala at Pagsisisi' },
+  '应许祝福': { en: 'Promise & Blessing', fil: 'Pangako at Pagpapala' },
+  '圣经真理': { en: 'Bible Truth', fil: 'Katotohanan ng Bibliya' },
+};
+export function titleCategoryLabel(category: string, lang: 'zh-CN' | 'en' | 'fil'): string {
+  if (lang === 'zh-CN') return category;
+  const l = TITLE_CATEGORY_LABELS[category];
+  return l ? (lang === 'fil' ? l.fil : l.en) : category;
+}
+
 
 /**
  * 文案库：每分类 5 条 {topic} 占位句式 + 5 句式 × 6 主题词 = 30 条

@@ -12,16 +12,16 @@ import { uid } from './types';
 import { duckGain } from './audioFx';
 
 /* ---------------- 情绪分类 ---------------- */
-export interface BgmMood { id: string; labelZh: string; labelEn: string; }
+export interface BgmMood { id: string; labelZh: string; labelEn: string; labelFil: string; }
 export const BGM_MOODS: BgmMood[] = [
-  { id: 'calm', labelZh: '宁静', labelEn: 'Calm' },
-  { id: 'inspire', labelZh: '励志', labelEn: 'Inspiring' },
-  { id: 'warm', labelZh: '温暖', labelEn: 'Warm' },
-  { id: 'solemn', labelZh: '庄重', labelEn: 'Solemn' },
-  { id: 'joy', labelZh: '喜乐', labelEn: 'Joyful' },
-  { id: 'night', labelZh: '夜晚', labelEn: 'Night' },
-  { id: 'hope', labelZh: '希望', labelEn: 'Hopeful' },
-  { id: 'prayer', labelZh: '祷告', labelEn: 'Prayer' },
+  { id: 'calm', labelZh: '宁静', labelEn: 'Calm', labelFil: 'Mahinahon' },
+  { id: 'inspire', labelZh: '励志', labelEn: 'Inspiring', labelFil: 'Nakaka-inspire' },
+  { id: 'warm', labelZh: '温暖', labelEn: 'Warm', labelFil: 'Mainit' },
+  { id: 'solemn', labelZh: '庄重', labelEn: 'Solemn', labelFil: 'Mataimtim' },
+  { id: 'joy', labelZh: '喜乐', labelEn: 'Joyful', labelFil: 'Masaya' },
+  { id: 'night', labelZh: '夜晚', labelEn: 'Night', labelFil: 'Gabi' },
+  { id: 'hope', labelZh: '希望', labelEn: 'Hopeful', labelFil: 'Umaasa' },
+  { id: 'prayer', labelZh: '祷告', labelEn: 'Prayer', labelFil: 'Panalangin' },
 ];
 
 /* ---------------- 用户音乐元数据 ---------------- */

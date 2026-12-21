@@ -20,20 +20,27 @@ import { detectExportFormat } from './lib/exportFormat';
 import { exportVideo } from './lib/exporter';
 import { isNative, saveBlob, saveText, shareBlob } from './lib/saveFile';
 import { loadProject, saveProject } from './lib/storage';
+import {
+  loadUiLang, saveUiLang, tFor, pickLabel, localizeError, type UiLang,
+} from './lib/i18n';
+import { titleCategoryLabel } from './lib/titles';
 
 type Tab = 'cut' | 'subtitle' | 'title' | 'bgm' | 'export';
 
-const REASON_ZH: Record<string, string> = {
-  'fast-pace': '语速较快，建议更紧的气口',
-  'normal-pace': '语速正常',
-  'slow-pace': '语速较慢，建议保留呼吸感',
-  'strong-tone': '语气较强，降低底噪灵敏度',
-  'soft-tone': '语气较柔，提高底噪灵敏度',
-  'long-sentence-pauses': '句间停顿较长，已保护',
-  'no-speech-data': '无字幕词时间，按默认推荐',
+const REASON_KEYS: Record<string, Parameters<ReturnType<typeof tFor>>[0]> = {
+  'fast-pace': 'reasonFast',
+  'normal-pace': 'reasonNormal',
+  'slow-pace': 'reasonSlow',
+  'strong-tone': 'reasonStrong',
+  'soft-tone': 'reasonSoft',
+  'long-sentence-pauses': 'reasonLongPauses',
+  'no-speech-data': 'reasonNoData',
 };
 
 export default function App() {
+  const [lang, setLangState] = useState<UiLang>(loadUiLang);
+  const t = tFor(lang);
+  function setLang(l: UiLang) { setLangState(l); saveUiLang(l); }
   const initial = useMemo(loadProject, []);
   const [tab, setTab] = useState<Tab>('cut');
   const [videoUrl, setVideoUrl] = useState('');
@@ -129,7 +136,7 @@ export default function App() {
     return () => ro.disconnect();
   }, [titleText, titleStyle, titleYPct, videoUrl]);
 
-  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const fail = (e: unknown) => setError(localizeError(lang, e instanceof Error ? e.message : String(e)));
 
   function onPickVideo(file: File | undefined) {
     if (!file) return;
@@ -142,7 +149,7 @@ export default function App() {
       if (prev) URL.revokeObjectURL(prev);
       return URL.createObjectURL(file);
     });
-    setNotice('视频已导入（只在本机内存中，不上传）。可先播放预览，再到「气口」检测停顿。');
+    setNotice(t('videoImported'));
   }
 
   function togglePlay() {
@@ -165,10 +172,10 @@ export default function App() {
   async function decodeSamples(): Promise<{ samples: Float32Array; sampleRate: number }> {
     if (samplesRef.current) return samplesRef.current;
     const file = fileRef.current;
-    if (!file) throw new Error('请先导入视频。');
+    if (!file) throw new Error(t('errImportFirst'));
     const AudioCtx = window.AudioContext
       || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) throw new Error('此设备不支持 WebAudio，无法做气口检测。');
+    if (!AudioCtx) throw new Error(t('errNoWebAudio'));
     const ctx = new AudioCtx();
     try {
       const buf = await ctx.decodeAudioData(await file.arrayBuffer());
@@ -180,40 +187,43 @@ export default function App() {
       samplesRef.current = out;
       return out;
     } catch {
-      throw new Error('音频解码失败：此设备/WebView 可能不支持该视频的音频编码（常见于 HEVC/特殊编码）。可改用桌面版检测，或先导入 SRT 后用「按字幕间隙检测」。');
+      throw new Error(t('errDecodeAudio'));
     } finally {
       await ctx.close().catch(() => undefined);
     }
   }
 
   async function detectQikou() {
-    setError(''); setBusy('正在解码音频并检测气口…');
+    setError(''); setBusy(t('busyDetect'));
     try {
       const { samples, sampleRate } = await decodeSamples();
       const a = analyzeQikou(samples, sampleRate, qikou, cues);
       setSegments(a.kept.map(s => ({ ...s, enabled: true })));
       setAnalysis(
-        `原时长 ${fmt(a.durationSec)} → 剪后 ${fmt(a.keptSec)}，省 ${a.savedSec.toFixed(1)} 秒，`
-        + `保留 ${a.kept.length} 段；底噪 ${a.noiseFloorDb.toFixed(1)} dB，阈值 ${a.thresholdDb.toFixed(1)} dB。`
-        + (a.overcut ? ' 警告：剪掉超过 40%，可能阈值太高（背景音乐/音量大），请调低灵敏度或逐段检查。' : ''),
+        t('analysisResult', {
+          orig: fmt(a.durationSec), kept: fmt(a.keptSec), saved: a.savedSec.toFixed(1),
+          n: a.kept.length, floor: a.noiseFloorDb.toFixed(1), thr: a.thresholdDb.toFixed(1),
+        }) + (a.overcut ? t('overcutWarn') : ''),
       );
-      setNotice('气口检测完成。预览播放会自动跳过剪掉段，可逐段开关保留段。');
+      setNotice(t('detectDone'));
     } catch (e) { fail(e); } finally { setBusy(''); }
   }
 
   function detectBySubtitleGaps() {
     setError('');
-    if (!cues.length) { setError('还没有字幕：请先在「字幕」页导入 SRT 或手动添加。'); return; }
-    if (!duration) { setError('请先导入视频并等待时长读出。'); return; }
+    if (!cues.length) { setError(t('noCuesForGaps')); return; }
+    if (!duration) { setError(t('importWaitDuration')); return; }
     const gaps = detectSubtitleGaps(cues, qikou.minPauseSec, qikou.breathingPaddingSec, duration);
     const keptSegs = buildKeptSegments(gaps, duration);
     setSegments(keptSegs);
-    setAnalysis(`按字幕间隙检测：剪掉 ${gaps.length} 处长空白，保留 ${keptSegs.length} 段，`
-      + `剪后 ${fmt(totalDuration(enabledSegments(keptSegs)))}。`);
+    setAnalysis(t('gapsResult', {
+      gaps: gaps.length, kept: keptSegs.length,
+      dur: fmt(totalDuration(enabledSegments(keptSegs))),
+    }));
   }
 
   async function applyAdaptiveQikou() {
-    setError(''); setBusy('正在按语速/语气估算气口参数…');
+    setError(''); setBusy(t('busyAdaptive'));
     try {
       const words = wordsFromCues(cues);
       const speech = analyzeSpeech(words);
@@ -225,10 +235,13 @@ export default function App() {
       const rec = recommendQikou(speech, tone);
       setQikou(prev => applyAdaptive(prev, rec));
       setAnalysis(
-        `自适应推荐：最小停顿 ${rec.minPauseSec.toFixed(2)} 秒、留白 ${rec.breathingPaddingSec.toFixed(2)} 秒、`
-        + `灵敏度 ${rec.noiseSensitivity}%（${rec.reasons.map(r => REASON_ZH[r] ?? r).join('；')}）。`
-        + (words.length ? `语速约 ${Math.round(speech.wpm)} 词/分钟（由字幕时间估算，非 ASR 词时间）。` : '')
-        + '点「检测气口」应用。',
+        t('adaptiveResult', {
+          min: rec.minPauseSec.toFixed(2), pad: rec.breathingPaddingSec.toFixed(2),
+          sens: rec.noiseSensitivity,
+          reasons: rec.reasons.map(r => (REASON_KEYS[r] ? t(REASON_KEYS[r]) : r)).join(lang === 'zh-CN' ? '；' : '; '),
+        })
+        + (words.length ? t('adaptiveWpm', { wpm: Math.round(speech.wpm) }) : '')
+        + t('adaptiveApplyHint'),
       );
     } catch (e) { fail(e); } finally { setBusy(''); }
   }
@@ -238,25 +251,25 @@ export default function App() {
     setError('');
     try {
       const parsed = parseSrt(await file.text());
-      if (!parsed.length) throw new Error('没有解析到字幕条，请确认是 SRT 格式文件。');
+      if (!parsed.length) throw new Error(t('srtNoCues'));
       setCues(parsed);
-      setNotice(`已导入 ${parsed.length} 条字幕（原视频时间）。`);
+      setNotice(t('srtImported', { n: parsed.length }));
     } catch (e) { fail(e); }
   }
 
   async function exportSrt() {
     setError('');
-    if (!cues.length) { setError('还没有字幕可导出。'); return; }
+    if (!cues.length) { setError(t('noCuesToExport')); return; }
     try {
       const saved = await saveText(cuesToSrt(cues), 'subtitles.srt');
       setNotice(saved.kind === 'native-file'
-        ? `字幕已保存到 Documents：${saved.uri}` : '字幕 SRT 已下载。');
+        ? t('srtSavedNative', { uri: saved.uri ?? '' }) : t('srtDownloaded'));
     } catch (e) { fail(e); }
   }
 
   function addCue() {
     const start = Math.max(0, current);
-    setCues(prev => [...prev, { id: uid(), start, end: start + 2, text: '新字幕' }]
+    setCues(prev => [...prev, { id: uid(), start, end: start + 2, text: t('newSubtitle') }]
       .sort((a, b) => a.start - b.start));
   }
 
@@ -277,7 +290,7 @@ export default function App() {
     try {
       const AudioCtx = window.AudioContext
         || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) throw new Error('此设备不支持 WebAudio，无法试听 BGM。');
+      if (!AudioCtx) throw new Error(t('errNoWebAudioBgm'));
       const ctx = bgmCtxRef.current ?? new AudioCtx();
       bgmCtxRef.current = ctx;
       await ctx.resume();
@@ -309,26 +322,26 @@ export default function App() {
     if (!file) return;
     setError('');
     const check = validateBgmFile(file.name, file.size);
-    if (!check.ok) { setError(check.reason ?? '音频文件不合规'); return; }
+    if (!check.ok) { setError(localizeError(lang, check.reason ?? t('errBgmInvalid'))); return; }
     try {
       const AudioCtx = window.AudioContext
         || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) throw new Error('此设备不支持 WebAudio。');
+      if (!AudioCtx) throw new Error(t('errNoWebAudioPlain'));
       const ctx = bgmCtxRef.current ?? new AudioCtx();
       bgmCtxRef.current = ctx;
       customBgmBufferRef.current = await ctx.decodeAudioData(await file.arrayBuffer());
       setCustomBgmName(file.name);
       setBgmEnabled(true);
       stopBgmPreview();
-      setNotice(`自定义 BGM「${file.name}」已载入（只在本机，不上传；重启应用后需重新选择）。`);
+      setNotice(t('customBgmLoaded', { name: file.name }));
     } catch {
-      setError('自定义 BGM 解码失败，请换 MP3/WAV/M4A 文件重试。');
+      setError(t('customBgmDecodeFailed'));
     }
   }
 
   async function doExport() {
     setError(''); setNotice('');
-    if (!videoUrl || !duration) { setError('请先导入视频。'); return; }
+    if (!videoUrl || !duration) { setError(t('errImportFirst')); return; }
     stopBgmPreview();
     videoRef.current?.pause();
     cancelExportRef.current = false;
@@ -349,10 +362,12 @@ export default function App() {
         onProgress: setExportProgress,
         isCancelled: () => cancelExportRef.current,
       });
-      const filename = `口播成片-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${out.format.ext}`;
+      const filename = `${t('resultFilePrefix')}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${out.format.ext}`;
       setResult({ blob: out.blob, url: URL.createObjectURL(out.blob), filename });
-      setNotice(`导出完成：${out.format.label}，成片 ${fmt(out.durationSec)}，`
-        + `${(out.blob.size / 1024 / 1024).toFixed(1)} MB。请点「保存到本机」或「分享」。`);
+      setNotice(t('exportDone', {
+        format: out.format.label, dur: fmt(out.durationSec),
+        size: (out.blob.size / 1024 / 1024).toFixed(1),
+      }));
     } catch (e) { fail(e); } finally { setExporting(false); }
   }
 
@@ -363,7 +378,7 @@ export default function App() {
       const saved = await saveBlob(result.blob, result.filename);
       setResult({ ...result, savedUri: saved.uri });
       setNotice(saved.kind === 'native-file'
-        ? `已保存到 Documents：${saved.uri}` : '成片已开始下载。');
+        ? t('savedNative', { uri: saved.uri ?? '' }) : t('downloadStarted'));
     } catch (e) { fail(e); }
   }
 
@@ -378,8 +393,14 @@ export default function App() {
   return (
     <div className="app">
       <header>
-        <h1>菲律宾AI真人口播剪辑</h1>
-        <span className="badge">移动版 v0.7.1 · 纯本地</span>
+        <h1>{t('appName')}</h1>
+        <span className="badge">{t('badge', { version: '0.7.2' })}</span>
+        <select aria-label={t('language')} value={lang}
+          onChange={e => setLang(e.target.value as UiLang)}>
+          <option value="zh-CN">{t('langZh')}</option>
+          <option value="en">{t('langEn')}</option>
+          <option value="fil">{t('langFil')}</option>
+        </select>
       </header>
 
       <section className="previewCard">
@@ -397,8 +418,8 @@ export default function App() {
             />
           ) : (
             <div className="emptyPreview">
-              <p>还没有视频</p>
-              <p className="muted">导入手机里的口播视频开始剪辑。视频只在本机处理，不上传云端。</p>
+              <p>{t('noVideo')}</p>
+              <p className="muted">{t('noVideoHint')}</p>
             </div>
           )}
           <canvas ref={titleCanvasRef} className="titleOverlay" />
@@ -406,12 +427,12 @@ export default function App() {
         </div>
         <div className="controls">
           <label className="btn primary">
-            导入视频
+            {t('importVideo')}
             <input type="file" accept="video/*" hidden
               onChange={e => { onPickVideo(e.target.files?.[0]); e.target.value = ''; }} />
           </label>
           <button className="btn" onClick={togglePlay} disabled={!videoUrl}>
-            {playing ? '暂停' : '播放'}
+            {playing ? t('pause') : t('play')}
           </button>
           <span className="time">{fmt(current)} / {fmt(duration)}</span>
         </div>
@@ -425,10 +446,10 @@ export default function App() {
             setCurrent(t);
           }}
         />
-        {videoName && <p className="muted small">当前视频：{videoName}（重启应用后需重新导入；字幕/标题/剪切设置已本地保存）</p>}
+        {videoName && <p className="muted small">{t('currentVideo', { name: videoName })}</p>}
         <label className="check">
           <input type="checkbox" checked={skipCuts} onChange={e => setSkipCuts(e.target.checked)} />
-          预览时自动跳过剪掉的气口段
+          {t('skipCuts')}
         </label>
       </section>
 
@@ -439,39 +460,39 @@ export default function App() {
       <main>
         {tab === 'cut' && (
           <section className="card">
-            <h2>气口剪切（去停顿）</h2>
+            <h2>{t('cutTitle')}</h2>
             <div className="row">
-              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.gentle })}>温和</button>
-              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.standard })}>标准</button>
-              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.strong })}>强力</button>
-              <button className="btn" onClick={applyAdaptiveQikou}>按语速自适应</button>
+              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.gentle })}>{t('presetGentle')}</button>
+              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.standard })}>{t('presetStandard')}</button>
+              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.strong })}>{t('presetStrong')}</button>
+              <button className="btn" onClick={applyAdaptiveQikou}>{t('adaptiveBtn')}</button>
             </div>
-            <label className="slider">最小停顿 {qikou.minPauseSec.toFixed(2)} 秒
+            <label className="slider">{t('minPause', { v: qikou.minPauseSec.toFixed(2) })}
               <input type="range" min={0.1} max={2} step={0.05} value={qikou.minPauseSec}
                 onChange={e => setQikou({ ...qikou, minPauseSec: Number(e.target.value) })} />
             </label>
-            <label className="slider">前后留白 {qikou.breathingPaddingSec.toFixed(2)} 秒
+            <label className="slider">{t('padding', { v: qikou.breathingPaddingSec.toFixed(2) })}
               <input type="range" min={0} max={0.6} step={0.01} value={qikou.breathingPaddingSec}
                 onChange={e => setQikou({ ...qikou, breathingPaddingSec: Number(e.target.value) })} />
             </label>
-            <label className="slider">底噪灵敏度 {qikou.noiseSensitivity}%
+            <label className="slider">{t('sensitivity', { v: qikou.noiseSensitivity })}
               <input type="range" min={0} max={100} step={1} value={qikou.noiseSensitivity}
                 onChange={e => setQikou({ ...qikou, noiseSensitivity: Number(e.target.value) })} />
             </label>
             <label className="check">
               <input type="checkbox" checked={qikou.syncSubtitleGaps}
                 onChange={e => setQikou({ ...qikou, syncSubtitleGaps: e.target.checked })} />
-              同步剪除字幕间长空白
+              {t('syncSubs')}
             </label>
             <div className="row">
-              <button className="btn primary" onClick={detectQikou} disabled={!videoUrl}>检测气口</button>
-              <button className="btn" onClick={detectBySubtitleGaps}>按字幕间隙检测</button>
-              <button className="btn" onClick={() => { setSegments([]); setAnalysis(''); }}>清除剪切</button>
+              <button className="btn primary" onClick={detectQikou} disabled={!videoUrl}>{t('detectQikou')}</button>
+              <button className="btn" onClick={detectBySubtitleGaps}>{t('detectByGaps')}</button>
+              <button className="btn" onClick={() => { setSegments([]); setAnalysis(''); }}>{t('clearCuts')}</button>
             </div>
             {analysis && <p className="muted">{analysis}</p>}
             {segments.length > 0 && (
               <>
-                <p>保留段 {kept.length}/{segments.length} 段，剪后 {fmt(totalDuration(kept))}。关掉的段不会出现在成片里；点时间可预览该段。</p>
+                <p>{t('keptSummary', { kept: kept.length, total: segments.length, dur: fmt(totalDuration(kept)) })}</p>
                 <ul className="list">
                   {segments.map((s, i) => (
                     <li key={i} className={s.enabled ? '' : 'disabled'}>
@@ -479,7 +500,7 @@ export default function App() {
                         <input type="checkbox" checked={s.enabled}
                           onChange={e => setSegments(prev => prev.map((p, j) =>
                             j === i ? { ...p, enabled: e.target.checked } : p))} />
-                        第 {i + 1} 段
+                        {t('segmentN', { n: i + 1 })}
                       </label>
                       <button className="link" onClick={() => {
                         const v = videoRef.current;
@@ -490,27 +511,24 @@ export default function App() {
                 </ul>
               </>
             )}
-            {!segments.length && <p className="muted">尚未检测：导出时将保留整条视频。默认参数与桌面版一致（最小停顿 {defaultQikou().minPauseSec} 秒）。</p>}
+            {!segments.length && <p className="muted">{t('notDetected', { v: defaultQikou().minPauseSec })}</p>}
           </section>
         )}
 
         {tab === 'subtitle' && (
           <section className="card">
-            <h2>字幕</h2>
-            <p className="warn">
-              本地语音识别（ASR）：移动端待接入。手机端暂不做云端识别（避免上传与密钥存储）；
-              替代路径：① 在桌面版用本地识别生成 SRT 后导入这里；② 手动添加/编辑字幕条。
-            </p>
+            <h2>{t('subtitleTitle')}</h2>
+            <p className="warn">{t('asrPendingNote')}</p>
             <div className="row">
               <label className="btn">
-                导入 SRT
+                {t('importSrt')}
                 <input type="file" accept=".srt,text/plain" hidden
                   onChange={e => { void onPickSrt(e.target.files?.[0]); e.target.value = ''; }} />
               </label>
-              <button className="btn" onClick={exportSrt}>导出 SRT</button>
-              <button className="btn primary" onClick={addCue}>在当前时间加字幕</button>
+              <button className="btn" onClick={exportSrt}>{t('exportSrt')}</button>
+              <button className="btn primary" onClick={addCue}>{t('addCueAt')}</button>
             </div>
-            <p className="muted">共 {cues.length} 条，时间是原视频时间；预览与导出会自动对应剪切后的画面。</p>
+            <p className="muted">{t('cuesCount', { n: cues.length })}</p>
             <ul className="list cues">
               {cues.map(c => (
                 <li key={c.id} className={currentCue?.id === c.id ? 'active' : ''}>
@@ -519,12 +537,12 @@ export default function App() {
                       const v = videoRef.current;
                       if (v) v.currentTime = c.start;
                     }}>{fmt(c.start)}</button>
-                    <input type="number" step={0.1} min={0} value={c.start.toFixed(1)} aria-label="开始秒"
+                    <input type="number" step={0.1} min={0} value={c.start.toFixed(1)} aria-label={t('cueStartSec')}
                       onChange={e => patchCue(c.id, { start: Math.max(0, Number(e.target.value) || 0) })} />
                     <span>→</span>
-                    <input type="number" step={0.1} min={0} value={c.end.toFixed(1)} aria-label="结束秒"
+                    <input type="number" step={0.1} min={0} value={c.end.toFixed(1)} aria-label={t('cueEndSec')}
                       onChange={e => patchCue(c.id, { end: Math.max(c.start, Number(e.target.value) || c.start) })} />
-                    <button className="btn danger" onClick={() => setCues(prev => prev.filter(x => x.id !== c.id))}>删</button>
+                    <button className="btn danger" onClick={() => setCues(prev => prev.filter(x => x.id !== c.id))}>{t('deleteCue')}</button>
                   </div>
                   <textarea value={c.text} rows={2}
                     onChange={e => patchCue(c.id, { text: e.target.value })} />
@@ -536,10 +554,10 @@ export default function App() {
 
         {tab === 'title' && (
           <section className="card">
-            <h2>标题库（328 条 · 16 种花字）</h2>
-            <input type="text" value={titleText} placeholder="标题文字（可直接编辑，显示在预览上方）"
+            <h2>{t('titleLibraryTitle')}</h2>
+            <input type="text" value={titleText} placeholder={t('titlePlaceholder')}
               onChange={e => setTitleText(e.target.value)} />
-            <label className="slider">标题纵向位置 {titleYPct}%
+            <label className="slider">{t('titleYPos', { v: titleYPct })}
               <input type="range" min={6} max={55} step={1} value={titleYPct}
                 onChange={e => setTitleYPct(Number(e.target.value))} />
             </label>
@@ -549,13 +567,13 @@ export default function App() {
                   className={`chip ${s.id === titleStyleId ? 'selected' : ''}`}
                   style={{ background: s.decoration === 'plain' ? '#222' : s.bannerColor, color: s.textColor }}
                   onClick={() => setTitleStyleId(s.id)}>
-                  {s.nameZh}
+                  {pickLabel(lang, s)}
                 </button>
               ))}
             </div>
             {generatedTitles.length > 0 && (
               <>
-                <h3>按字幕文案生成（本地规则）</h3>
+                <h3>{t('generatedFromCues')}</h3>
                 <ul className="list">
                   {generatedTitles.map((t, i) => (
                     <li key={i}>
@@ -565,19 +583,19 @@ export default function App() {
                 </ul>
               </>
             )}
-            <h3>从标题库挑选</h3>
+            <h3>{t('pickFromLibrary')}</h3>
             <div className="row">
-              <input type="search" value={titleQuery} placeholder="搜索标题/分类，如 panalangin"
+              <input type="search" value={titleQuery} placeholder={t('searchTitlesPlaceholder')}
                 onChange={e => setTitleQuery(e.target.value)} />
-              <input type="text" value={topic} placeholder="{topic} 主题词"
+              <input type="text" value={topic} placeholder={t('topicPlaceholder')}
                 onChange={e => setTopic(e.target.value)} />
             </div>
             <div className="row wrap">
               <button className={`chip ${!titleCategory ? 'selected' : ''}`}
-                onClick={() => setTitleCategory('')}>全部</button>
+                onClick={() => setTitleCategory('')}>{t('allCategories')}</button>
               {TITLE_CATEGORIES.map(c => (
                 <button key={c} className={`chip ${c === titleCategory ? 'selected' : ''}`}
-                  onClick={() => setTitleCategory(c)}>{c}</button>
+                  onClick={() => setTitleCategory(c)}>{titleCategoryLabel(c, lang)}</button>
               ))}
             </div>
             <ul className="list">
@@ -587,43 +605,43 @@ export default function App() {
                     onClick={() => setTitleText(fillTitleTopic(item.text, topic))}>
                     {item.text}
                   </button>
-                  <span className="muted small">{item.category}</span>
+                  <span className="muted small">{titleCategoryLabel(item.category, lang)}</span>
                 </li>
               ))}
             </ul>
-            <button className="btn" onClick={() => setTitleText('')}>清除标题</button>
+            <button className="btn" onClick={() => setTitleText('')}>{t('clearTitle')}</button>
           </section>
         )}
 
         {tab === 'bgm' && (
           <section className="card">
-            <h2>背景音乐（本地合成）</h2>
+            <h2>{t('bgmTitle')}</h2>
             <label className="check">
               <input type="checkbox" checked={bgmEnabled}
                 onChange={e => setBgmEnabled(e.target.checked)} />
-              导出时铺背景音乐（淡入 1 秒、淡出 2 秒）
+              {t('bgmEnable')}
             </label>
-            <label className="slider">BGM 音量 {Math.round(bgmVolume * 100)}%
+            <label className="slider">{t('bgmVolume', { v: Math.round(bgmVolume * 100) })}
               <input type="range" min={0} max={0.6} step={0.01} value={bgmVolume}
                 onChange={e => setBgmVolume(Number(e.target.value))} />
             </label>
             <div className="row">
               <button className="btn primary" onClick={toggleBgmPreview}>
-                {bgmPreviewing ? '停止试听' : '试听当前 BGM'}
+                {bgmPreviewing ? t('stopPreview') : t('previewBgm')}
               </button>
               <label className="btn">
-                上传我的音乐
+                {t('uploadMyMusic')}
                 <input type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg" hidden
                   onChange={e => { void onPickCustomBgm(e.target.files?.[0]); e.target.value = ''; }} />
               </label>
             </div>
             {customBgmName && (
-              <p>当前使用自定义音乐：{customBgmName}
+              <p>{t('customBgmCurrent', { name: customBgmName })}
                 <button className="link" onClick={() => {
                   customBgmBufferRef.current = null;
                   setCustomBgmName('');
                   stopBgmPreview();
-                }}>改回内置合成曲目</button>
+                }}>{t('backToBuiltin')}</button>
               </p>
             )}
             <ul className="list">
@@ -635,39 +653,36 @@ export default function App() {
                     customBgmBufferRef.current = null;
                     setCustomBgmName('');
                     stopBgmPreview();
-                  }}>{t.labelZh}</button>
-                  <span className="muted small">{moodLabel(t.mood)} · {t.bpm} BPM</span>
+                  }}>{pickLabel(lang, t)}</button>
+                  <span className="muted small">{moodLabel(t.mood, lang)} · {t.bpm} BPM</span>
                 </li>
               ))}
             </ul>
-            <p className="muted">内置曲目为程序合成（无版权素材）；自定义音乐只在本机解码使用，不上传。</p>
+            <p className="muted">{t('bgmNote')}</p>
           </section>
         )}
 
         {tab === 'export' && (
           <section className="card">
-            <h2>导出成片</h2>
+            <h2>{t('exportTitle')}</h2>
             <ul className="summary">
-              <li>成片时长：{fmt(exportDur)}（{segments.length ? `保留 ${kept.length} 段` : '整条视频，未剪气口'}）</li>
-              <li>字幕：{cues.length} 条烧录进画面</li>
-              <li>标题：{titleText.trim() ? `「${titleText}」· ${titleStyle.nameZh}` : '无'}</li>
-              <li>BGM：{bgmEnabled ? `${customBgmName || bgmTrack.labelZh} · 音量 ${Math.round(bgmVolume * 100)}%` : '无'}</li>
-              <li>导出格式：{exportFormat ? exportFormat.label : '此设备不支持 MediaRecorder，无法移动端导出（请用桌面版）'}</li>
+              <li>{t('summaryDuration', { dur: fmt(exportDur), detail: segments.length ? t('summaryKept', { n: kept.length }) : t('summaryWhole') })}</li>
+              <li>{t('summarySubtitles', { n: cues.length })}</li>
+              <li>{t('summaryTitle', { detail: titleText.trim() ? `「${titleText}」· ${pickLabel(lang, titleStyle)}` : t('none') })}</li>
+              <li>{t('summaryBgm', { detail: bgmEnabled ? `${customBgmName || pickLabel(lang, bgmTrack)} · ${t('bgmVolumeDetail', { v: Math.round(bgmVolume * 100) })}` : t('none') })}</li>
+              <li>{t('summaryFormat', { format: exportFormat ? exportFormat.label : t('formatUnsupported') })}</li>
             </ul>
-            <p className="warn">
-              实时渲染：导出耗时约等于成片时长，导出时请保持应用在前台、不要锁屏。
-              画质上限短边 720 / 长边 1280；需要更高画质或本地 ASR 请用桌面版。
-            </p>
+            <p className="warn">{t('exportWarn')}</p>
             {!exporting ? (
               <button className="btn primary big" onClick={doExport} disabled={!videoUrl || !exportFormat}>
-                开始导出
+                {t('startExport')}
               </button>
             ) : (
               <>
                 <progress value={exportProgress} max={1} />
-                <p>正在渲染 {Math.round(exportProgress * 100)}%…</p>
+                <p>{t('rendering', { v: Math.round(exportProgress * 100) })}</p>
                 <button className="btn danger" onClick={() => { cancelExportRef.current = true; }}>
-                  取消导出
+                  {t('cancelExport')}
                 </button>
               </>
             )}
@@ -677,9 +692,9 @@ export default function App() {
                 <p className="muted small">{result.filename} · {(result.blob.size / 1024 / 1024).toFixed(1)} MB</p>
                 <div className="row">
                   <button className="btn primary" onClick={saveResult}>
-                    {isNative() ? '保存到本机 Documents' : '保存/下载成片'}
+                    {isNative() ? t('saveToDocuments') : t('saveDownload')}
                   </button>
-                  <button className="btn" onClick={shareResult}>分享</button>
+                  <button className="btn" onClick={shareResult}>{t('share')}</button>
                 </div>
               </div>
             )}
@@ -689,8 +704,8 @@ export default function App() {
 
       <nav className="tabbar">
         {([
-          ['cut', '气口'], ['subtitle', '字幕'], ['title', '标题'],
-          ['bgm', '音乐'], ['export', '导出'],
+          ['cut', t('tabCut')], ['subtitle', t('tabSubtitle')], ['title', t('tabTitle')],
+          ['bgm', t('tabBgm')], ['export', t('tabExport')],
         ] as [Tab, string][]).map(([id, label]) => (
           <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>
             {label}

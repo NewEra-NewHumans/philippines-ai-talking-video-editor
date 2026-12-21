@@ -1,8 +1,8 @@
 # 菲律宾AI真人口播剪辑 · 移动版（Android / iOS）
 
-Capacitor 9 + Vite + React + TypeScript，版本 0.7.1，appId `ph.aitalking.editor`
+Capacitor 9 + Vite + React + TypeScript，版本 0.7.2，appId `ph.aitalking.editor`
 （与桌面版一致；桌面版不在移动商店上架，若将来要与另一款移动应用并存再改
-`.mobile` 后缀），应用名「菲律宾AI真人口播剪辑」，中文界面默认。
+`.mobile` 后缀），应用名「菲律宾AI真人口播剪辑」，界面三语：简体中文默认，可切 English / Filipino（Tagalog），顶部语言选择器切换、选择保存在本机（src/lib/i18n.ts）。
 
 **纯本地运行、不上传云端**：导入、气口检测、字幕、标题、BGM、导出全部在
 设备上完成。Android 只声明 Capacitor 默认的 `INTERNET` 权限（保留供将来
@@ -123,7 +123,7 @@ xcodebuild \
 # 打包未签名 IPA（仅构建验证，装不上真机）：
 mkdir -p Payload
 cp -R ios/build/Build/Products/Release-iphoneos/App.app Payload/
-zip -r philippines-ai-talking-editor-0.7.1-ios-unsigned.ipa Payload
+zip -r philippines-ai-talking-editor-0.7.2-ios-unsigned.ipa Payload
 ```
 
 说明：
@@ -157,6 +157,6 @@ mobile/
       saveFile.ts          # Filesystem 保存 + Share 分享 / Web 下载
       storage.ts           # localStorage 项目状态
   tests/mobile.test.ts     # vitest 逻辑测试
-  android/                 # Capacitor 生成（版本 0.7.1 / versionCode 701）
-  ios/                     # Capacitor 生成（MARKETING_VERSION 0.7.1）
+  android/                 # Capacitor 生成（版本 0.7.2 / versionCode 701）
+  ios/                     # Capacitor 生成（MARKETING_VERSION 0.7.2）
 ```

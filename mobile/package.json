@@ -1,6 +1,6 @@
 {
   "name": "philippines-ai-talking-video-editor-mobile",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "type": "module",
   "description": "菲律宾AI真人口播剪辑 Android/iOS 移动版 (Capacitor + React + TypeScript)，纯本地运行、不上传云端。",

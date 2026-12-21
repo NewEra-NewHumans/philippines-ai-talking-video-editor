@@ -24,20 +24,21 @@ export interface WhisperModelInfo {
   sizeLabel: string;
   noteZh: string;
   noteEn: string;
+  noteFil: string;
   recommended?: boolean;
 }
 
 export const WHISPER_MODELS: WhisperModelInfo[] = [
   { id: 'tiny', repo: 'Systran/faster-whisper-tiny', approxBytes: 75_000_000, sizeLabel: '~75 MB',
-    noteZh: '最快，Tagalog 错拼多，仅适合试跑', noteEn: 'Fastest; many Tagalog errors, trial only' },
+    noteZh: '最快，Tagalog 错拼多，仅适合试跑', noteEn: 'Fastest; many Tagalog errors, trial only', noteFil: 'Pinakamabilis; maraming pagkakamali sa Tagalog, pang-subok lang' },
   { id: 'base', repo: 'Systran/faster-whisper-base', approxBytes: 145_000_000, sizeLabel: '~145 MB',
-    noteZh: '能看懂，错误仍多', noteEn: 'Readable, still error-prone' },
+    noteZh: '能看懂，错误仍多', noteEn: 'Readable, still error-prone', noteFil: 'Nababasa, marami pa ring pagkakamali' },
   { id: 'small', repo: 'Systran/faster-whisper-small', approxBytes: 490_000_000, sizeLabel: '~490 MB',
-    noteZh: '推荐默认：可直接生成字幕，CPU 可跑', noteEn: 'Recommended default: subtitle-ready, CPU-friendly', recommended: true },
+    noteZh: '推荐默认：可直接生成字幕，CPU 可跑', noteEn: 'Recommended default: subtitle-ready, CPU-friendly', noteFil: 'Inirerekomendang default: handa na sa subtitle, kaya ng CPU', recommended: true },
   { id: 'medium', repo: 'Systran/faster-whisper-medium', approxBytes: 1_500_000_000, sizeLabel: '~1.5 GB',
-    noteZh: '更准，CPU 较慢', noteEn: 'More accurate, slow on CPU' },
+    noteZh: '更准，CPU 较慢', noteEn: 'More accurate, slow on CPU', noteFil: 'Mas tumpak, mabagal sa CPU' },
   { id: 'large-v3', repo: 'Systran/faster-whisper-large-v3', approxBytes: 3_100_000_000, sizeLabel: '~3.1 GB',
-    noteZh: '最准，建议 NVIDIA 显卡', noteEn: 'Most accurate; NVIDIA GPU recommended' },
+    noteZh: '最准，建议 NVIDIA 显卡', noteEn: 'Most accurate; NVIDIA GPU recommended', noteFil: 'Pinakatumpak; inirerekomenda ang NVIDIA GPU' },
 ];
 export const whisperModel = (id: string): WhisperModelInfo =>
   WHISPER_MODELS.find(m => m.id === id) || WHISPER_MODELS[2];

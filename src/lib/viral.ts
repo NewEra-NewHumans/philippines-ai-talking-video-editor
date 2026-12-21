@@ -101,24 +101,24 @@ export function shortPhraseCues(cues: Cue[], maxWords = 4, maxDur = 1.2): Cue[] 
 
 /* ---------------- P1: built-in scene assets (procedural, honest) ---------------- */
 export interface SceneAsset {
-  id: string; theme: string; labelZh: string; labelEn: string;
+  id: string; theme: string; labelZh: string; labelEn: string; labelFil: string;
   emoji: string; colors: [string, string, string]; // sky / mid / ground
 }
 export const SCENE_ASSETS: SceneAsset[] = [
-  { id: 'scene-prayer', theme: 'prayer', labelZh: '祈祷', labelEn: 'Prayer', emoji: '🙏', colors: ['#2b3a67', '#7a5c9e', '#1c2340'] },
-  { id: 'scene-sermon', theme: 'sermon', labelZh: '讲道敬拜', labelEn: 'Sermon & worship', emoji: '🕊️', colors: ['#3a2b5c', '#b07d4f', '#241a3d'] },
-  { id: 'scene-bible', theme: 'bible', labelZh: '圣经阅读', labelEn: 'Bible reading', emoji: '📖', colors: ['#4a3520', '#a67c52', '#2e2013'] },
-  { id: 'scene-family', theme: 'family', labelZh: '家庭团聚', labelEn: 'Family', emoji: '👨‍👩‍👧', colors: ['#7a4a2b', '#d99a5c', '#4d2d17'] },
-  { id: 'scene-home', theme: 'home', labelZh: '家居日常', labelEn: 'Home life', emoji: '🏠', colors: ['#5c4a7a', '#c9a86a', '#382c4d'] },
-  { id: 'scene-nature', theme: 'nature', labelZh: '自然山野', labelEn: 'Nature', emoji: '🌄', colors: ['#2e5c4f', '#7fb069', '#1d3d34'] },
-  { id: 'scene-light', theme: 'light', labelZh: '光芒希望', labelEn: 'Light & hope', emoji: '🌅', colors: ['#8a5a2b', '#f2c14e', '#5c3a17'] },
-  { id: 'scene-city', theme: 'city', labelZh: '城市生活', labelEn: 'City life', emoji: '🌆', colors: ['#2b3a5c', '#e07a5f', '#1a2438'] },
-  { id: 'scene-work', theme: 'work', labelZh: '工作打拼', labelEn: 'Work', emoji: '💼', colors: ['#334155', '#94a3b8', '#1e293b'] },
-  { id: 'scene-phone', theme: 'phone', labelZh: '手机分心', labelEn: 'Phone distraction', emoji: '📱', colors: ['#1f2937', '#6d28d9', '#111827'] },
-  { id: 'scene-night', theme: 'night', labelZh: '夜晚安睡', labelEn: 'Night & rest', emoji: '🌙', colors: ['#111827', '#334155', '#030712'] },
-  { id: 'scene-heart', theme: 'love', labelZh: '爱与感恩', labelEn: 'Love & gratitude', emoji: '❤️', colors: ['#7a2b3a', '#e07a8a', '#4d1722'] },
-  { id: 'scene-church', theme: 'church', labelZh: '教会聚会', labelEn: 'Church gathering', emoji: '⛪', colors: ['#3d348b', '#f7ede2', '#26215c'] },
-  { id: 'scene-sea', theme: 'sea', labelZh: '海边宁静', labelEn: 'Sea & calm', emoji: '🌊', colors: ['#155e75', '#38bdf8', '#0c3d4d'] },
+  { id: 'scene-prayer', theme: 'prayer', labelZh: '祈祷', labelEn: 'Prayer', labelFil: 'Panalangin', emoji: '🙏', colors: ['#2b3a67', '#7a5c9e', '#1c2340'] },
+  { id: 'scene-sermon', theme: 'sermon', labelZh: '讲道敬拜', labelEn: 'Sermon & worship', labelFil: 'Sermon at pagsamba', emoji: '🕊️', colors: ['#3a2b5c', '#b07d4f', '#241a3d'] },
+  { id: 'scene-bible', theme: 'bible', labelZh: '圣经阅读', labelEn: 'Bible reading', labelFil: 'Pagbabasa ng Bibliya', emoji: '📖', colors: ['#4a3520', '#a67c52', '#2e2013'] },
+  { id: 'scene-family', theme: 'family', labelZh: '家庭团聚', labelEn: 'Family', labelFil: 'Pamilya', emoji: '👨‍👩‍👧', colors: ['#7a4a2b', '#d99a5c', '#4d2d17'] },
+  { id: 'scene-home', theme: 'home', labelZh: '家居日常', labelEn: 'Home life', labelFil: 'Buhay sa bahay', emoji: '🏠', colors: ['#5c4a7a', '#c9a86a', '#382c4d'] },
+  { id: 'scene-nature', theme: 'nature', labelZh: '自然山野', labelEn: 'Nature', labelFil: 'Kalikasan', emoji: '🌄', colors: ['#2e5c4f', '#7fb069', '#1d3d34'] },
+  { id: 'scene-light', theme: 'light', labelZh: '光芒希望', labelEn: 'Light & hope', labelFil: 'Liwanag at pag-asa', emoji: '🌅', colors: ['#8a5a2b', '#f2c14e', '#5c3a17'] },
+  { id: 'scene-city', theme: 'city', labelZh: '城市生活', labelEn: 'City life', labelFil: 'Buhay sa lungsod', emoji: '🌆', colors: ['#2b3a5c', '#e07a5f', '#1a2438'] },
+  { id: 'scene-work', theme: 'work', labelZh: '工作打拼', labelEn: 'Work', labelFil: 'Trabaho', emoji: '💼', colors: ['#334155', '#94a3b8', '#1e293b'] },
+  { id: 'scene-phone', theme: 'phone', labelZh: '手机分心', labelEn: 'Phone distraction', labelFil: 'Distraksyon ng telepono', emoji: '📱', colors: ['#1f2937', '#6d28d9', '#111827'] },
+  { id: 'scene-night', theme: 'night', labelZh: '夜晚安睡', labelEn: 'Night & rest', labelFil: 'Gabi at pahinga', emoji: '🌙', colors: ['#111827', '#334155', '#030712'] },
+  { id: 'scene-heart', theme: 'love', labelZh: '爱与感恩', labelEn: 'Love & gratitude', labelFil: 'Pag-ibig at pasasalamat', emoji: '❤️', colors: ['#7a2b3a', '#e07a8a', '#4d1722'] },
+  { id: 'scene-church', theme: 'church', labelZh: '教会聚会', labelEn: 'Church gathering', labelFil: 'Pagtitipon ng simbahan', emoji: '⛪', colors: ['#3d348b', '#f7ede2', '#26215c'] },
+  { id: 'scene-sea', theme: 'sea', labelZh: '海边宁静', labelEn: 'Sea & calm', labelFil: 'Dagat at katahimikan', emoji: '🌊', colors: ['#155e75', '#38bdf8', '#0c3d4d'] },
 ];
 export const sceneById = (id: string) => SCENE_ASSETS.find(s => s.id === id);
 export const sceneByTheme = (theme: string) =>
@@ -146,31 +146,31 @@ export function sceneSvgDataUrl(asset: SceneAsset, w = 720, h = 1280): string {
 
 /* ---------------- P1: built-in BGM / SFX (procedural synth) ---------------- */
 export interface BgmTrack {
-  id: string; labelZh: string; labelEn: string; mood: string;
+  id: string; labelZh: string; labelEn: string; labelFil: string; mood: string;
   bpm: number; rootHz: number; progression: number[]; // semitone offsets of chord roots
   wave: 'piano' | 'pad' | 'pluck';
   minor?: boolean; // minor triad voicing (solemn/night moods)
 }
 export const BGM_TRACKS: BgmTrack[] = [
-  { id: 'bgm-piano-calm', labelZh: '钢琴·宁静祷告', labelEn: 'Piano · Calm Prayer', mood: 'prayer', bpm: 66, rootHz: 261.63, progression: [0, -4, 5, -2], wave: 'piano' },
-  { id: 'bgm-pad-warm', labelZh: '氛围·温暖垫底', labelEn: 'Pad · Warm Underscore', mood: 'warm', bpm: 60, rootHz: 220, progression: [0, 5, -4, 7], wave: 'pad' },
-  { id: 'bgm-inspire', labelZh: '励志·晨光', labelEn: 'Inspiring · Morning Light', mood: 'inspire', bpm: 84, rootHz: 293.66, progression: [0, 7, -3, 5], wave: 'pluck' },
-  { id: 'bgm-hope', labelZh: '希望·缓缓上升', labelEn: 'Hope · Slow Rise', mood: 'hope', bpm: 72, rootHz: 246.94, progression: [0, -2, 3, 7], wave: 'piano' },
-  { id: 'bgm-night', labelZh: '夜晚·安睡', labelEn: 'Night · Rest', mood: 'night', bpm: 54, rootHz: 196, progression: [0, -4, -2, 5], wave: 'pad', minor: true },
-  { id: 'bgm-joy', labelZh: '喜乐·轻快', labelEn: 'Joy · Light & Bright', mood: 'joy', bpm: 96, rootHz: 329.63, progression: [0, 5, 7, 5], wave: 'pluck' },
-  { id: 'bgm-calm-river', labelZh: '宁静·溪流', labelEn: 'Calm · Quiet River', mood: 'calm', bpm: 58, rootHz: 233.08, progression: [0, 5, 7, -4], wave: 'piano' },
-  { id: 'bgm-calm-breath', labelZh: '宁静·呼吸', labelEn: 'Calm · Slow Breath', mood: 'calm', bpm: 52, rootHz: 174.61, progression: [0, -2, 5, 7], wave: 'pad' },
-  { id: 'bgm-solemn-organ', labelZh: '庄重·圣殿', labelEn: 'Solemn · Sanctuary', mood: 'solemn', bpm: 56, rootHz: 196, progression: [0, -4, 3, -2], wave: 'pad', minor: true },
-  { id: 'bgm-solemn-piano', labelZh: '庄重·沉思钢琴', labelEn: 'Solemn · Reflective Piano', mood: 'solemn', bpm: 62, rootHz: 220, progression: [0, 3, -4, 5], wave: 'piano', minor: true },
-  { id: 'bgm-warm-home', labelZh: '温暖·回家', labelEn: 'Warm · Coming Home', mood: 'warm', bpm: 70, rootHz: 261.63, progression: [0, 7, 5, -2], wave: 'piano' },
-  { id: 'bgm-inspire-rise', labelZh: '励志·攀登', labelEn: 'Inspiring · The Climb', mood: 'inspire', bpm: 92, rootHz: 311.13, progression: [0, 5, 7, 12], wave: 'pluck' },
-  { id: 'bgm-joy-morning', labelZh: '喜乐·清晨敬拜', labelEn: 'Joy · Morning Worship', mood: 'joy', bpm: 100, rootHz: 349.23, progression: [0, 7, 5, 7], wave: 'piano' },
-  { id: 'bgm-prayer-night', labelZh: '祷告·夜祷', labelEn: 'Prayer · Night Watch', mood: 'prayer', bpm: 50, rootHz: 185, progression: [0, -4, -2, 3], wave: 'pad', minor: true },
+  { id: 'bgm-piano-calm', labelZh: '钢琴·宁静祷告', labelEn: 'Piano · Calm Prayer', labelFil: 'Piano · Mahinahong Panalangin', mood: 'prayer', bpm: 66, rootHz: 261.63, progression: [0, -4, 5, -2], wave: 'piano' },
+  { id: 'bgm-pad-warm', labelZh: '氛围·温暖垫底', labelEn: 'Pad · Warm Underscore', labelFil: 'Pad · Mainit na Underscore', mood: 'warm', bpm: 60, rootHz: 220, progression: [0, 5, -4, 7], wave: 'pad' },
+  { id: 'bgm-inspire', labelZh: '励志·晨光', labelEn: 'Inspiring · Morning Light', labelFil: 'Nakaka-inspire · Liwanag ng Umaga', mood: 'inspire', bpm: 84, rootHz: 293.66, progression: [0, 7, -3, 5], wave: 'pluck' },
+  { id: 'bgm-hope', labelZh: '希望·缓缓上升', labelEn: 'Hope · Slow Rise', labelFil: 'Pag-asa · Mabagal na Pagtaas', mood: 'hope', bpm: 72, rootHz: 246.94, progression: [0, -2, 3, 7], wave: 'piano' },
+  { id: 'bgm-night', labelZh: '夜晚·安睡', labelEn: 'Night · Rest', labelFil: 'Gabi · Pahinga', mood: 'night', bpm: 54, rootHz: 196, progression: [0, -4, -2, 5], wave: 'pad', minor: true },
+  { id: 'bgm-joy', labelZh: '喜乐·轻快', labelEn: 'Joy · Light & Bright', labelFil: 'Kagalakan · Magaan at Maliwanag', mood: 'joy', bpm: 96, rootHz: 329.63, progression: [0, 5, 7, 5], wave: 'pluck' },
+  { id: 'bgm-calm-river', labelZh: '宁静·溪流', labelEn: 'Calm · Quiet River', labelFil: 'Mahinahon · Tahimik na Ilog', mood: 'calm', bpm: 58, rootHz: 233.08, progression: [0, 5, 7, -4], wave: 'piano' },
+  { id: 'bgm-calm-breath', labelZh: '宁静·呼吸', labelEn: 'Calm · Slow Breath', labelFil: 'Mahinahon · Mabagal na Paghinga', mood: 'calm', bpm: 52, rootHz: 174.61, progression: [0, -2, 5, 7], wave: 'pad' },
+  { id: 'bgm-solemn-organ', labelZh: '庄重·圣殿', labelEn: 'Solemn · Sanctuary', labelFil: 'Mataimtim · Santuwaryo', mood: 'solemn', bpm: 56, rootHz: 196, progression: [0, -4, 3, -2], wave: 'pad', minor: true },
+  { id: 'bgm-solemn-piano', labelZh: '庄重·沉思钢琴', labelEn: 'Solemn · Reflective Piano', labelFil: 'Mataimtim · Mapagnilay na Piano', mood: 'solemn', bpm: 62, rootHz: 220, progression: [0, 3, -4, 5], wave: 'piano', minor: true },
+  { id: 'bgm-warm-home', labelZh: '温暖·回家', labelEn: 'Warm · Coming Home', labelFil: 'Mainit · Pag-uwi', mood: 'warm', bpm: 70, rootHz: 261.63, progression: [0, 7, 5, -2], wave: 'piano' },
+  { id: 'bgm-inspire-rise', labelZh: '励志·攀登', labelEn: 'Inspiring · The Climb', labelFil: 'Nakaka-inspire · Ang Pag-akyat', mood: 'inspire', bpm: 92, rootHz: 311.13, progression: [0, 5, 7, 12], wave: 'pluck' },
+  { id: 'bgm-joy-morning', labelZh: '喜乐·清晨敬拜', labelEn: 'Joy · Morning Worship', labelFil: 'Kagalakan · Pagsamba sa Umaga', mood: 'joy', bpm: 100, rootHz: 349.23, progression: [0, 7, 5, 7], wave: 'piano' },
+  { id: 'bgm-prayer-night', labelZh: '祷告·夜祷', labelEn: 'Prayer · Night Watch', labelFil: 'Panalangin · Bantay sa Gabi', mood: 'prayer', bpm: 50, rootHz: 185, progression: [0, -4, -2, 3], wave: 'pad', minor: true },
 ];
 export const SFX_DEFS = [
-  { id: 'sfx-whoosh', labelZh: '转场呼啸', labelEn: 'Whoosh transition' },
-  { id: 'sfx-pop', labelZh: '强调弹出', labelEn: 'Pop accent' },
-  { id: 'sfx-chime', labelZh: '金句提示音', labelEn: 'Chime accent' },
+  { id: 'sfx-whoosh', labelZh: '转场呼啸', labelEn: 'Whoosh transition', labelFil: 'Whoosh transition' },
+  { id: 'sfx-pop', labelZh: '强调弹出', labelEn: 'Pop accent', labelFil: 'Pop accent' },
+  { id: 'sfx-chime', labelZh: '金句提示音', labelEn: 'Chime accent', labelFil: 'Chime accent' },
 ] as const;
 
 const semi = (root: number, n: number) => root * Math.pow(2, n / 12);

@@ -4,7 +4,7 @@
 Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，
 **全部本地运行，不上传云端**。
 
-![version](https://img.shields.io/badge/version-0.7.1-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
+![version](https://img.shields.io/badge/version-0.7.2-blue) ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20iOS-lightgrey) ![local](https://img.shields.io/badge/local--only-no%20cloud%20upload-green)
 
 ## 🔒 本地优先，隐私第一
 
@@ -16,7 +16,8 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 
 ## ✨ 功能
 
-- **🔄 联网自动更新（v0.7.1）**：启动后自动查本仓库 GitHub Release（设置可关），新版横幅提示，确认后下载对应平台包并校验 SHA256；Windows 安装版校验后启动安装向导，免安装版/macOS 未签名版提示手动替换/安装。这一版需手动装一次，更新全流程从下一版起验证
+- **🌐 界面三语（v0.7.2）**：桌面版与 Android 版界面均可选**简体中文（默认）/ English / Filipino（Tagalog）**，在设置（桌面）或顶部语言选择器（移动版）切换，选择保存在本机、重启保留。词典三语 key 对齐有自动测试把关
+- **🔄 联网自动更新（v0.7.1）**：启动后自动查本仓库 GitHub Release（设置可关），新版横幅提示，确认后下载对应平台包并校验 SHA256；Windows 安装版校验后启动安装向导，免安装版/macOS 未签名版提示手动替换/安装。这一版需手动装一次，更新全流程由 v0.7.2 发版验证（装 v0.7.1 的用户应收到更新提示）
 - **📱 Android / iOS 移动版（v0.7.1）**：触屏五页签（导入预览、气口检测剪切、字幕 SRT 导入编辑、标题库挑选上屏、BGM、导出 MP4/WebM）；移动端本地语音识别**待接入**，可用桌面版生成 SRT 导入。Android APK 为 debug 签名可侧载（非商店签名）；iOS 为未签名包，无 Apple Developer 账号普通 iPhone 装不上（见下载说明）
 
 - **🎵 背景音乐库（v0.7）**：自带 14 首程序合成 BGM 按情绪分类（宁静/励志/
@@ -57,7 +58,7 @@ Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪
 - **模板 / 特效 / 贴纸**：6 套口播模板、滤镜参数与预设、贴纸库可拖动缩放
 - **声音与美颜**：降噪、电流声消除、声音均衡、响度统一、磨皮提亮柔光
 - **自定义素材库**：自己的音效/转场/素材库优先匹配
-- **中文界面**（默认简体中文，可切 English），非破坏性剪辑，原始视频永不修改
+- **三语界面**（默认简体中文，可切 English / Filipino-Tagalog，桌面+移动版一致），非破坏性剪辑，原始视频永不修改
 
 ## 📥 下载与安装
 

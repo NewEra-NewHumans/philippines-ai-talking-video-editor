@@ -56,7 +56,7 @@ import {
 import { BGM_MOODS, validateBgmFile, saveUserBgm, listUserBgm, deleteUserBgm, updateUserBgm, makeBgmPlacement, bgmGainAt, type UserBgmMeta } from './lib/bgm';
 import { analyzeSpeech, analyzeTone, recommendQikou, applyAdaptive, type SpeechAnalysis, type ToneAnalysis, type QikouRecommendation } from './lib/adaptive';
 import { auditCues, fixCues, speechOnsets, estimateOffset, applyOffset, type AuditResult } from './lib/align';
-import { TITLE_TYPES, TITLE_STYLES, TITLE_LIBRARY, searchTitles, generateTitlesFromText, splitTitleLines, titleTokens, drawTitle, type TitleCandidate } from './lib/titles';
+import { TITLE_TYPES, TITLE_STYLES, TITLE_LIBRARY, searchTitles, generateTitlesFromText, splitTitleLines, titleTokens, drawTitle, titleCategoryLabel, type TitleCandidate } from './lib/titles';
 import {
   loadAutoUpdateCheck, saveAutoUpdateCheck, shouldShowUpdateBanner,
   UPDATE_DISMISSED_KEY, type UpdateCheckResult,
@@ -206,7 +206,7 @@ export default function App() {
     <select aria-label={t('language')} value={lang} onChange={e => setLang(e.target.value as UiLang)}>
       <option value="zh-CN">{t('langZh')}</option>
       <option value="en">{t('langEn')}</option>
-      <option value="fil" disabled>{t('langFilipinoSoon')}</option>
+      <option value="fil">{t('langFil')}</option>
     </select>
   );
   const [notice, setNotice] = useState('');
@@ -1128,7 +1128,7 @@ export default function App() {
     const track = BGM_TRACKS.find(x => x.id === trackId) || BGM_TRACKS[0];
     const secs = 32;
     const blob = new Blob([encodeWavMono(renderBgmSamples(track, secs)) as BlobPart], { type: 'audio/wav' });
-    const item: SoundItem = { id: `builtin-${track.id}`, name: `${lang === 'zh-CN' ? track.labelZh : track.labelEn} (built-in)`,
+    const item: SoundItem = { id: `builtin-${track.id}`, name: `${lang === 'zh-CN' ? track.labelZh : lang === 'fil' ? track.labelFil : track.labelEn} (built-in)`,
       url: URL.createObjectURL(blob), duration: secs, format: 'WAV', category: 'Background Music',
       keywords: `${track.mood} built-in generated royalty-free`, favorite: false };
     builtinSoundCache.current.set(trackId, item);
@@ -1141,7 +1141,7 @@ export default function App() {
     const def = SFX_DEFS.find(x => x.id === sfxId) || SFX_DEFS[0];
     const samples = renderSfxSamples(sfxId);
     const blob = new Blob([encodeWavMono(samples) as BlobPart], { type: 'audio/wav' });
-    const item: SoundItem = { id: `builtin-${sfxId}`, name: `${lang === 'zh-CN' ? def.labelZh : def.labelEn} (built-in)`,
+    const item: SoundItem = { id: `builtin-${sfxId}`, name: `${lang === 'zh-CN' ? def.labelZh : lang === 'fil' ? def.labelFil : def.labelEn} (built-in)`,
       url: URL.createObjectURL(blob), duration: samples.length / 22050, format: 'WAV',
       category: 'Transition', keywords: 'built-in generated royalty-free', favorite: false };
     builtinSoundCache.current.set(sfxId, item);
@@ -1762,7 +1762,7 @@ export default function App() {
           return (<div key={m.id} className="row" style={{ alignItems: 'center' }}>
             <b style={{ minWidth: 90 }}>{m.id}</b>
             <span className="muted" style={{ minWidth: 70 }}>{m.sizeLabel}</span>
-            <span className="muted" style={{ flex: 1 }}>{lang === 'zh-CN' ? m.noteZh : m.noteEn}
+            <span className="muted" style={{ flex: 1 }}>{lang === 'zh-CN' ? m.noteZh : lang === 'fil' ? m.noteFil : m.noteEn}
               {m.recommended && <> · {t('modelRecommended')}</>}
               {st?.installed ? <> · {t('modelInstalled')} ({formatBytes(st.sizeBytes)})</>
                 : st?.partialBytes > 0 ? <> · {t('modelPartial', { size: formatBytes(st.partialBytes) })}</>
@@ -2106,7 +2106,7 @@ export default function App() {
             <div className="grid" style={{ gridTemplateColumns: '1fr 1fr 1fr', margin: '8px 0' }}>
               {SCENE_ASSETS.map(a => <div key={a.id} className="list-item" style={{ margin: 0 }}>
                 <img src={sceneSvgDataUrl(a, 240, 320)} alt={a.labelEn} style={{ width: '100%', borderRadius: 6 }} />
-                <b>{lang === 'zh-CN' ? a.labelZh : a.labelEn}</b>
+                <b>{lang === 'zh-CN' ? a.labelZh : lang === 'fil' ? a.labelFil : a.labelEn}</b>
                 <div className="row">
                   <button onClick={() => insertScene(a.id, 'split')}>{t('sceneInsertSplit')}</button>
                   <button onClick={() => insertScene(a.id, 'full')}>{t('sceneInsertFull')}</button>
@@ -2140,11 +2140,11 @@ export default function App() {
             <div className="chip-row">
               <button className={bgmMood === 'all' ? 'on' : ''} onClick={() => setBgmMood('all')}>{t('bgmMoodAll')}</button>
               {BGM_MOODS.map(m => <button key={m.id} className={bgmMood === m.id ? 'on' : ''}
-                onClick={() => setBgmMood(m.id)}>{lang === 'zh-CN' ? m.labelZh : m.labelEn}</button>)}
+                onClick={() => setBgmMood(m.id)}>{lang === 'zh-CN' ? m.labelZh : lang === 'fil' ? m.labelFil : m.labelEn}</button>)}
             </div>
             {BGM_TRACKS.filter(tr => bgmMood === 'all' || tr.mood === bgmMood).map(tr => <div key={tr.id} className="list-item">
-              <b>{lang === 'zh-CN' ? tr.labelZh : tr.labelEn}</b>{' '}
-              <span className="badge">{(BGM_MOODS.find(m => m.id === tr.mood) || {} as any)[lang === 'zh-CN' ? 'labelZh' : 'labelEn'] || tr.mood} · {tr.bpm} BPM</span>
+              <b>{lang === 'zh-CN' ? tr.labelZh : lang === 'fil' ? tr.labelFil : tr.labelEn}</b>{' '}
+              <span className="badge">{(BGM_MOODS.find(m => m.id === tr.mood) || {} as any)[lang === 'zh-CN' ? 'labelZh' : lang === 'fil' ? 'labelFil' : 'labelEn'] || tr.mood} · {tr.bpm} BPM</span>
               <div className="row">
                 <button onClick={() => audition(builtinBgmSound(tr.id).url, tr.id)}>
                   {auditionId === tr.id ? t('bgmStop') : `▶ ${t('bgmAudition')}`}</button>
@@ -2169,7 +2169,7 @@ export default function App() {
                 </div>
                 <div className="row">
                   <select value={meta.category} onChange={e => patchUserBgm(meta.id, { category: e.target.value })}>
-                    {BGM_MOODS.map(m => <option key={m.id} value={m.id}>{lang === 'zh-CN' ? m.labelZh : m.labelEn}</option>)}
+                    {BGM_MOODS.map(m => <option key={m.id} value={m.id}>{lang === 'zh-CN' ? m.labelZh : lang === 'fil' ? m.labelFil : m.labelEn}</option>)}
                   </select>
                   <input value={meta.keywords} placeholder={t('bgmTags')} style={{ flex: 1 }}
                     onChange={e => patchUserBgm(meta.id, { keywords: e.target.value })} />
@@ -2177,7 +2177,7 @@ export default function App() {
               </div>); })}
             <h4>{t('builtinBgm')}</h4>
             {SFX_DEFS.map(d => <div key={d.id} className="list-item">
-              <b>{lang === 'zh-CN' ? d.labelZh : d.labelEn}</b>
+              <b>{lang === 'zh-CN' ? d.labelZh : lang === 'fil' ? d.labelFil : d.labelEn}</b>
               <div className="row">
                 <button onClick={() => audition(builtinSfxSound(d.id).url, d.id)}>
                   {auditionId === d.id ? t('bgmStop') : `▶ ${t('bgmAudition')}`}</button>
@@ -2405,11 +2405,11 @@ export default function App() {
             <p className="muted">{t('titlesNote')}</p>
             <label>{t('titleStyle')}
               <select value={titleStyleId} onChange={e => setTitleStyleId(e.target.value)}>
-                {TITLE_STYLES.map(st => <option key={st.id} value={st.id}>{lang === 'zh-CN' ? st.nameZh : st.nameEn}</option>)}
+                {TITLE_STYLES.map(st => <option key={st.id} value={st.id}>{lang === 'zh-CN' ? st.nameZh : lang === 'fil' ? st.nameFil : st.nameEn}</option>)}
               </select></label>
             <div className="row" style={{ flexWrap: 'wrap' }}>
               {TITLE_STYLES.map(st => (
-                <button key={st.id} title={lang === 'zh-CN' ? st.nameZh : st.nameEn}
+                <button key={st.id} title={lang === 'zh-CN' ? st.nameZh : lang === 'fil' ? st.nameFil : st.nameEn}
                   onClick={() => setTitleStyleId(st.id)}
                   style={{ background: st.bannerColor, color: st.highlightColor, fontWeight: 900,
                     border: titleStyleId === st.id ? '2px solid #ff7ac0' : '1px solid #2c3350',
@@ -2418,11 +2418,11 @@ export default function App() {
             <h4>{t('titleCandidates')}</h4>
             <div className="row">
               <button className="primary" onClick={genTitles}>{t('titleGen')}</button>
-              <button onClick={() => placeTitle(lang === 'zh-CN' ? 'Bagong Pamagat' : 'New Title', 'manual')}>{t('titleManual')}</button>
+              <button onClick={() => placeTitle(lang === 'zh-CN' ? '新标题' : lang === 'fil' ? 'Bagong Pamagat' : 'New Title', 'manual')}>{t('titleManual')}</button>
             </div>
             <p className="muted">{t('titleAiPending')}</p>
             {titleCands.map((c, i) => <div key={i} className="list-item">
-              <span className="badge">{(TITLE_TYPES.find(x => x.id === c.type) || {} as any)[lang === 'zh-CN' ? 'labelZh' : 'labelEn'] || c.type}</span>
+              <span className="badge">{(TITLE_TYPES.find(x => x.id === c.type) || {} as any)[lang === 'zh-CN' ? 'labelZh' : lang === 'fil' ? 'labelFil' : 'labelEn'] || c.type}</span>
               <b>{c.text}</b>
               <div className="row"><button className="primary" onClick={() => placeTitle(c.text, 'generated', c.type)}>{t('titleUse')}</button></div>
             </div>)}
@@ -2432,7 +2432,7 @@ export default function App() {
             <div className="chip-row">
               <button className={titleCat === 'all' ? 'on' : ''} onClick={() => setTitleCat('all')}>{t('titleAllCats')}</button>
               {[...new Set(TITLE_LIBRARY.map(x => x.category))].map(cat =>
-                <button key={cat} className={titleCat === cat ? 'on' : ''} onClick={() => setTitleCat(cat)}>{cat}</button>)}
+                <button key={cat} className={titleCat === cat ? 'on' : ''} onClick={() => setTitleCat(cat)}>{titleCategoryLabel(cat, lang)}</button>)}
             </div>
             {searchTitles(titleQuery, titleCat === 'all' ? undefined : titleCat).slice(0, 60).map(item => (
               <div key={item.id} className="list-item title-card"
@@ -2440,7 +2440,7 @@ export default function App() {
                 onClick={() => placeTitle(item.text.replace('{topic}', 'Diyos'), 'library', item.type)}>
                 <b style={{ color: titleStyleOf(titleStyleId).textColor,
                   textShadow: `0 2px 0 ${titleStyleOf(titleStyleId).strokeColor}` }}>{item.text}</b>
-                <br /><small>{item.category} · {(TITLE_TYPES.find(x => x.id === item.type) || {} as any)[lang === 'zh-CN' ? 'labelZh' : 'labelEn'] || item.type}</small>
+                <br /><small>{titleCategoryLabel(item.category, lang)} · {(TITLE_TYPES.find(x => x.id === item.type) || {} as any)[lang === 'zh-CN' ? 'labelZh' : lang === 'fil' ? 'labelFil' : 'labelEn'] || item.type}</small>
               </div>))}
             <h4>{t('titlePlaced')} ({ed.titles.length})</h4>
             {ed.titles.map(ti => <div key={ti.id} className="list-item">
@@ -2448,7 +2448,7 @@ export default function App() {
                 onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, text: e.target.value } : x) })} />
               <div className="row">
                 <select value={ti.styleId} onChange={e => patch({ titles: ed.titles.map(x => x.id === ti.id ? { ...x, styleId: e.target.value } : x) })}>
-                  {TITLE_STYLES.map(st => <option key={st.id} value={st.id}>{lang === 'zh-CN' ? st.nameZh : st.nameEn}</option>)}
+                  {TITLE_STYLES.map(st => <option key={st.id} value={st.id}>{lang === 'zh-CN' ? st.nameZh : lang === 'fil' ? st.nameFil : st.nameEn}</option>)}
                 </select>
                 <button onClick={() => seek(ti.start)}>▶</button>
                 <button onClick={() => patch({ titles: ed.titles.filter(x => x.id !== ti.id) })}>{t('delete')}</button>
@@ -2946,7 +2946,7 @@ export default function App() {
             <div className="row">
               <button onClick={() => download(`${projectName}.project.json`, new Blob([JSON.stringify({ projectId, projectName, createdAt, ed }, null, 2)], { type: 'application/json' }))}>{t('exportProjectJson')}</button>
               <label>{t('importJson')}<input type="file" accept=".json" onChange={async e => { const f = e.target.files?.[0]; if (!f) return;
-                if (f.size > 20_000_000) { setNotice('项目文件过大（>20MB），已拒绝导入 / Project file too large'); return; } const j = JSON.parse(await f.text()); setProjectName(typeof j.projectName === 'string' ? j.projectName.slice(0, 200) : t('importedProject')); patch(mergeEditable(j.ed)); }} /></label>
+                if (f.size > 20_000_000) { setNotice(t('projectTooLarge')); return; } const j = JSON.parse(await f.text()); setProjectName(typeof j.projectName === 'string' ? j.projectName.slice(0, 200) : t('importedProject')); patch(mergeEditable(j.ed)); }} /></label>
             </div>
           </div>}
           {rightTab === 'Export' && <div>
