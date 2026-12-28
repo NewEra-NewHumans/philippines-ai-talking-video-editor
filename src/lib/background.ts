@@ -21,12 +21,121 @@ export interface BackgroundSettings {
   bgImageUrl: string;      // object URL of uploaded background (not persisted)
   reframeEnabled: boolean;
   reframeStrength: number; // 0..1
+  // v0.7.3 edge refinement (AI mask + chroma)
+  maskFeather: number;     // 0..1 edge feather (blur) width
+  edgeAdjust: number;      // -1..1 shrink(-)/expand(+) the person edge
+  hairProtect: number;     // 0..1 higher keeps fine hair (lower threshold)
 }
 export const defaultBackground = (): BackgroundSettings => ({
   mode: 'none', keyColor: '#00b140', tolerance: 0.32, feather: 0.18, spill: 0.6,
   replacement: 'color', bgColor: '#1d2233', bgImageUrl: '',
   reframeEnabled: false, reframeStrength: 0.7,
+  maskFeather: 0.35, edgeAdjust: 0, hairProtect: 0.7,
 });
+/** Coerce untrusted/legacy background JSON. */
+export function coerceBackground(raw: any): BackgroundSettings {
+  const d = defaultBackground();
+  if (!raw || typeof raw !== 'object') return d;
+  const num = (v: any, fb: number, lo: number, hi: number) =>
+    typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fb;
+  return {
+    mode: ['none', 'chroma', 'ai'].includes(raw.mode) ? raw.mode : d.mode,
+    keyColor: typeof raw.keyColor === 'string' ? raw.keyColor.slice(0, 16) : d.keyColor,
+    tolerance: num(raw.tolerance, d.tolerance, 0, 1),
+    feather: num(raw.feather, d.feather, 0, 1),
+    spill: num(raw.spill, d.spill, 0, 1),
+    replacement: ['transparent', 'color', 'blur', 'image'].includes(raw.replacement) ? raw.replacement : d.replacement,
+    bgColor: typeof raw.bgColor === 'string' ? raw.bgColor.slice(0, 16) : d.bgColor,
+    bgImageUrl: '',
+    reframeEnabled: raw.reframeEnabled === true,
+    reframeStrength: num(raw.reframeStrength, d.reframeStrength, 0, 1),
+    maskFeather: num(raw.maskFeather, d.maskFeather, 0, 1),
+    edgeAdjust: num(raw.edgeAdjust, d.edgeAdjust, -1, 1),
+    hairProtect: num(raw.hairProtect, d.hairProtect, 0, 1),
+  };
+}
+/**
+ * Map edge settings to concrete mask parameters. Pure.
+ * hairProtect 1 -> threshold 0.25 (keep faint hair strands);
+ * hairProtect 0 -> threshold 0.65 (hard cut, cleaner background).
+ * edgeAdjust ±1 -> ±3 morphology iterations at mask resolution.
+ * maskFeather 1 -> blur radius 4 (mask pixels).
+ */
+export function maskEdgeParams(bg: Pick<BackgroundSettings, 'maskFeather' | 'edgeAdjust' | 'hairProtect'>) {
+  const hair = Math.min(1, Math.max(0, bg.hairProtect ?? 0.7));
+  const feather = Math.min(1, Math.max(0, bg.maskFeather ?? 0.35));
+  const edge = Math.min(1, Math.max(-1, bg.edgeAdjust ?? 0));
+  return {
+    threshold: Math.round((0.65 - hair * 0.4) * 1000) / 1000,
+    ramp: 0.08 + feather * 0.3,          // soft alpha ramp width around threshold
+    morphIters: Math.round(edge * 3),    // + dilate / - erode
+    blurRadius: Math.round(feather * 4),
+  };
+}
+/**
+ * Process a person-probability mask (0..1) into an alpha mask (0..1):
+ * threshold+ramp (hair protection) -> dilate/erode (edge adjust) ->
+ * box blur (feather). Pure, unit-tested; runs at mask resolution.
+ */
+export function processMask(mask: ArrayLike<number>, w: number, h: number,
+  bg: Pick<BackgroundSettings, 'maskFeather' | 'edgeAdjust' | 'hairProtect'>): Float32Array {
+  const { threshold, ramp, morphIters, blurRadius } = maskEdgeParams(bg);
+  let cur = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const v = mask[i] > 1 ? mask[i] / 255 : mask[i];
+    cur[i] = Math.min(1, Math.max(0, (v - (threshold - ramp / 2)) / ramp));
+  }
+  const morph = (src: Float32Array, dilate: boolean) => {
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let best = src[y * w + x];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const v = src[ny * w + nx];
+        best = dilate ? Math.max(best, v) : Math.min(best, v);
+      }
+      out[y * w + x] = best;
+    }
+    return out;
+  };
+  for (let i = 0; i < Math.abs(morphIters); i++) cur = morph(cur, morphIters > 0);
+  if (blurRadius > 0) {
+    // separable box blur, two passes ≈ gaussian feather
+    for (let pass = 0; pass < 2; pass++) {
+      const tmp = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let sum = 0, n = 0;
+        for (let dx = -blurRadius; dx <= blurRadius; dx++) {
+          const nx = x + dx; if (nx < 0 || nx >= w) continue;
+          sum += cur[y * w + nx]; n++;
+        }
+        tmp[y * w + x] = sum / n;
+      }
+      const out = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let sum = 0, n = 0;
+        for (let dy = -blurRadius; dy <= blurRadius; dy++) {
+          const ny = y + dy; if (ny < 0 || ny >= h) continue;
+          sum += tmp[ny * w + x]; n++;
+        }
+        out[y * w + x] = sum / n;
+      }
+      cur = out;
+    }
+  }
+  return cur;
+}
+/** Chroma parameters adjusted by the same edge sliders. Pure. */
+export function chromaEdgeParams(bg: BackgroundSettings): { tolerance: number; feather: number } {
+  const hair = Math.min(1, Math.max(0, bg.hairProtect ?? 0.7));
+  const edge = Math.min(1, Math.max(-1, bg.edgeAdjust ?? 0));
+  return {
+    // hairProtect keeps more edge pixels (lower tolerance); expand does too
+    tolerance: Math.min(0.9, Math.max(0.02, bg.tolerance - (hair - 0.5) * 0.12 - edge * 0.08)),
+    feather: Math.min(0.8, Math.max(0.01, bg.feather + (bg.maskFeather ?? 0.35) * 0.25)),
+  };
+}
 
 export function hexToRgb(hex: string): [number, number, number] {
   const m = hex.replace('#', '').match(/^([0-9a-f]{6})$/i);
@@ -75,12 +184,14 @@ export function applyChromaKey(data: Uint8ClampedArray, keyHex: string,
 
 /** Apply a segmentation mask (0..1 person probability per pixel) as alpha. */
 export function applyMaskAlpha(data: Uint8ClampedArray, mask: ArrayLike<number>,
-  maskW: number, maskH: number, imgW: number, imgH: number): void {
+  maskW: number, maskH: number, imgW: number, imgH: number,
+  edge?: Pick<BackgroundSettings, 'maskFeather' | 'edgeAdjust' | 'hairProtect'>): void {
+  const processed = edge ? processMask(mask, maskW, maskH, edge) : null;
   for (let y = 0; y < imgH; y++) {
     const my = Math.min(maskH - 1, Math.floor(y / imgH * maskH));
     for (let x = 0; x < imgW; x++) {
       const mx = Math.min(maskW - 1, Math.floor(x / imgW * maskW));
-      const v = mask[my * maskW + mx];
+      const v = processed ? processed[my * maskW + mx] : mask[my * maskW + mx];
       const a = v > 1 ? v : v * 255; // accept 0..1 floats or 0..255 bytes
       const i = (y * imgW + x) * 4;
       data[i + 3] = Math.min(data[i + 3], Math.max(0, Math.min(255, Math.round(a))));

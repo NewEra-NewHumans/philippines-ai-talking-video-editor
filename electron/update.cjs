@@ -218,10 +218,40 @@ function githubErrorMessage(status, headers) {
   return { rateLimited: false, resetAt: '', message: `检查更新失败：GitHub 返回 HTTP ${status}。请检查网络后重试，或打开下载页。` };
 }
 
+/** Parse the redirect target of github.com/<repo>/releases/latest.
+ *  Fallback version detection when the REST API is rate-limited (403,
+ *  unauthenticated 60/hour/IP — the likely reason v0.7.1 showed nothing):
+ *  the web redirect is not API-quota limited. Returns the tag or null.
+ *  Only the exact repo path on github.com is accepted. */
+function parseLatestRedirectTag(location) {
+  let u;
+  try { u = new URL(String(location || '')); } catch { return null; }
+  if (u.protocol !== 'https:' || u.hostname !== 'github.com') return null;
+  const m = u.pathname.match(new RegExp('^/' + UPDATE_REPO.replace('/', '\\/') + '/releases/tag/([^/]+)$'));
+  if (!m) return null;
+  const tag = decodeURIComponent(m[1]);
+  return parseVersion(tag.replace(/^v/i, '')) ? tag : null;
+}
+/** Summary for the fallback path: version known, asset/digest unknown, so
+ *  auto-download stays off and the UI sends the user to the download page
+ *  with the rate-limit reason stated — never a silent failure. */
+function fallbackSummary(tag, currentVersion, reason) {
+  const version = String(tag || '').replace(/^v/i, '');
+  if (!parseVersion(version)) return null;
+  return {
+    tag, version, name: tag, htmlUrl: UPDATE_PAGE_URL, publishedAt: '',
+    prerelease: false, draft: false,
+    currentVersion: String(currentVersion || ''),
+    updateAvailable: isNewerVersion(version, currentVersion),
+    asset: null, assetUrl: '', fallback: true, fallbackReason: String(reason || ''),
+  };
+}
+
 module.exports = {
   UPDATE_REPO, UPDATE_API_URL, UPDATE_PAGE_URL, UPDATE_HOSTS,
   isUpdateHost, isAllowedUpdateUrl,
   parseVersion, compareVersions, isNewerVersion,
   parseDigest, verifyDigest,
   selectUpdateAsset, safeAssetFilename, summarizeRelease, githubErrorMessage,
+  parseLatestRedirectTag, fallbackSummary,
 };

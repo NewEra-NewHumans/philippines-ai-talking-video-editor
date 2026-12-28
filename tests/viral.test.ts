@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  VIRAL_RECIPE, SUBTITLE_PRESETS, shortPhraseCues, isEmphasisCue,
+  SUBTITLE_PRESETS, shortPhraseCues, isEmphasisCue,
   SCENE_ASSETS, sceneSvgDataUrl, BGM_TRACKS, renderBgmSamples, renderSfxSamples,
   encodeWavMono, scoreThemes, planBroll, imagePromptFor, suggestCutTransitions,
   defaultImageGenSettings, buildImageRequest, parseImageResponse, generateImage,
@@ -11,12 +11,8 @@ import type { Cue } from '../src/lib/types';
 const cue = (start: number, text: string, words?: Cue['words']): Cue =>
   ({ id: `c${start}`, start, end: start + 3, text, words });
 
-describe('P0 viral recipe + dual subtitles', () => {
-  it('recipe matches reference-film parameters', () => {
-    expect(VIRAL_RECIPE.qikou.minPauseSec).toBe(0.4);
-    expect(VIRAL_RECIPE.qikou.breathingPaddingSec).toBe(0.15); // measured: 0.08 over-cuts
-    expect(VIRAL_RECIPE.baseScale).toBe(1.2);
-    expect(VIRAL_RECIPE.targetLoudnessDb).toBe(-16);
+describe('dual subtitles (one-click recipe removed in v0.7.3)', () => {
+  it('subtitle presets keep reference parameters', () => {
     expect(SUBTITLE_PRESETS.viral.color).toBe('#ffe600');
     expect(100 - SUBTITLE_PRESETS.viral.bottomPct).toBeGreaterThanOrEqual(65);
     expect(100 - SUBTITLE_PRESETS.viral.bottomPct).toBeLessThanOrEqual(75);

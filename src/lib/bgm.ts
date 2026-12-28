@@ -219,7 +219,7 @@ export async function updateUserBgm(
 
 /* ---------------- BGM 铺底纯函数 ---------------- */
 export interface BgmPlacementOptions {
-  volume?: number;   // 0..1，默认 0.16（与 VIRAL_RECIPE.bgmVolume 一致）
+  volume?: number;   // 0..1，默认 0.16
   fadeIn?: number;   // 秒，默认 1
   fadeOut?: number;  // 秒，默认 2
   duck?: boolean;    // 人声避让，默认 true

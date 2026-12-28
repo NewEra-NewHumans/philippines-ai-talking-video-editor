@@ -46,7 +46,7 @@ describe('v0.7.2 desktop i18n dictionary completeness', () => {
       'batchZoom', 'qikouSeconds', 'presetGentle', 'presetStandard', 'presetAggressive',
       'bgModeAi', 'bgKeyGreen', 'bgKeyBlue', 'bgTolerance', 'bgFeather', 'bgSpill',
       'fxBrightness', 'fxContrast', 'fxSaturation', 'fxVignette', 'beautySmoothing',
-      'beautyBrighten', 'audioAB', 'onlineBadge', 'modelDownload', 'viralCutFx',
+      'beautyBrighten', 'audioAB', 'onlineBadge', 'modelDownload', 'cutFx',
       'brollLayoutSplit', 'brollLayoutFull', 'cardFrameOn', 'imgEndpoint', 'tabTitles',
       'bgmLoop', 'paceNormal', 'highlightPlaceholder', 'tplNeonPink', 'exportSrt',
       'importSrt', 'importJson', 'exportWebm', 'downloadWebm', 'lmPhEnglish',
@@ -54,7 +54,7 @@ describe('v0.7.2 desktop i18n dictionary completeness', () => {
       'color', 'bottomPct', 'offsetSec', 'xOffset', 'yOffset', 'durationSec',
       'stkStart', 'stkEnd', 'stkRotation', 'titleStart', 'titleEnd', 'titleStyle',
       'audioTarget', 'modelResume', 'modelPause', 'bgmAudition', 'bgmStop', 'bgmDuck',
-      'cardQuick', 'cardPro', 'cardBatch', 'asrProviderTitle', 'device', 'providerEndpoint', 'storage', 'mediaLibrary', 'transitionLibrary', 'transcript', 'errorPrefix', 'fullscreen', 'quickStep3', 'quickStep4', 'prePaddingLabel', 'postPaddingLabel', 'zoomNormal', 'sourceRange', 'trimIn', 'trimOut', 'exportTitle', 'lmAuto', 'lmCebuano', 'lmIlocano', 'lmHiligaynon', 'batchTitle', 'batchAspect', 'batchAsrProvider', 'batchAsrModel', 'batchItemError', 'qikouFps', 'qikouPresetStandard', 'bgModeChroma', 'bgKeyColor', 'bgReplTransparent', 'reframeTitle', 'tplSermonName', 'tplCommerceName', 'tplNewsName', 'tplEmotionName', 'fxSharpness', 'fxFadeIn', 'fxFadeOut', 'beautyBeforeAfter', 'stickersTitle', 'stkAnimation', 'audioHum', 'audioNormalize', 'modelsDirLabel', 'viralTitle', 'viralBgm', 'builtinBgm', 'brollLayoutCard', 'bgmLibraryTitle', 'titlesTitle', 'titleLibrary',
+      'cardQuick', 'cardPro', 'cardBatch', 'asrProviderTitle', 'device', 'providerEndpoint', 'storage', 'mediaLibrary', 'transitionLibrary', 'transcript', 'errorPrefix', 'fullscreen', 'quickStep3', 'quickStep4', 'prePaddingLabel', 'postPaddingLabel', 'zoomNormal', 'sourceRange', 'trimIn', 'trimOut', 'exportTitle', 'lmAuto', 'lmCebuano', 'lmIlocano', 'lmHiligaynon', 'batchTitle', 'batchAspect', 'batchAsrProvider', 'batchAsrModel', 'batchItemError', 'qikouFps', 'qikouPresetStandard', 'bgModeChroma', 'bgKeyColor', 'bgReplTransparent', 'reframeTitle', 'tplSermonName', 'tplCommerceName', 'tplNewsName', 'tplEmotionName', 'fxSharpness', 'fxFadeIn', 'fxFadeOut', 'beautyBeforeAfter', 'stickersTitle', 'stkAnimation', 'audioHum', 'audioNormalize', 'modelsDirLabel', 'builtinBgm', 'brollLayoutCard', 'bgmLibraryTitle', 'titlesTitle', 'titleLibrary',
     ]);
     let translated = 0;
     for (const [key, v] of Object.entries(STRINGS)) {

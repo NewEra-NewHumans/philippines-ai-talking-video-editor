@@ -1,6 +1,6 @@
 # 菲律宾AI真人口播剪辑 · 移动版（Android / iOS）
 
-Capacitor 9 + Vite + React + TypeScript，版本 0.7.2，appId `ph.aitalking.editor`
+Capacitor 9 + Vite + React + TypeScript，版本 0.7.3，appId `ph.aitalking.editor`
 （与桌面版一致；桌面版不在移动商店上架，若将来要与另一款移动应用并存再改
 `.mobile` 后缀），应用名「菲律宾AI真人口播剪辑」，界面三语：简体中文默认，可切 English / Filipino（Tagalog），顶部语言选择器切换、选择保存在本机（src/lib/i18n.ts）。
 
@@ -123,7 +123,7 @@ xcodebuild \
 # 打包未签名 IPA（仅构建验证，装不上真机）：
 mkdir -p Payload
 cp -R ios/build/Build/Products/Release-iphoneos/App.app Payload/
-zip -r philippines-ai-talking-editor-0.7.2-ios-unsigned.ipa Payload
+zip -r philippines-ai-talking-editor-0.7.3-ios-unsigned.ipa Payload
 ```
 
 说明：
@@ -157,6 +157,14 @@ mobile/
       saveFile.ts          # Filesystem 保存 + Share 分享 / Web 下载
       storage.ts           # localStorage 项目状态
   tests/mobile.test.ts     # vitest 逻辑测试
-  android/                 # Capacitor 生成（版本 0.7.2 / versionCode 701）
-  ios/                     # Capacitor 生成（MARKETING_VERSION 0.7.2）
+  android/                 # Capacitor 生成（版本 0.7.3 / versionCode 701）
+  ios/                     # Capacitor 生成（MARKETING_VERSION 0.7.3）
 ```
+
+
+## v0.7.3
+
+- 预览区可拖入视频导入（平板/浏览器），非视频文件明确报错（三语）；手机上仍点「导入视频」。
+- 人声降噪（气口页）：轻/标准/强力 + 强度滑杆、原声/处理后 A/B、应用确认；手机用 WebAudio 实时链，桌面 MP4 的 FFmpeg 频谱降噪更强，界面已明说。动物叫等突发声只能减弱。
+- 气口草稿/应用：检测先预览预计效果，点「应用气口剪辑」才生效，可撤销；未应用有提示。
+- 导出说明：手机实时渲染（WebM/MP4 取决于设备），桌面 MP4 为 FFmpeg 快速导出。

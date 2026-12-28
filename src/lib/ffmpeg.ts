@@ -1,10 +1,8 @@
 import type { Clip, Aspect } from './types';
 /**
- * Desktop FFmpeg export path (Electron main process, pending integration).
- * Builds a real ffmpeg command that trims kept clips, concatenates them,
- * burns subtitles and scales to the target aspect. The browser build exports
- * WebM via MediaRecorder instead; MP4 export runs through this builder once
- * the Electron side spawns the bundled ffmpeg binary.
+ * Legacy simple FFmpeg command builder (copy-command fallback). The real
+ * desktop MP4 export lives in lib/exportMp4.ts and runs through the
+ * Electron main process with the bundled ffmpeg binary (v0.7.3).
  */
 export function buildFfmpegCommand(input: string, clips: Clip[], aspect: Aspect, srtPath: string | null, output: string): string[] {
   const size = aspect === '9:16' ? '1080:1920' : aspect === '1:1' ? '1080:1080' : '1920:1080';
@@ -15,7 +13,7 @@ export function buildFfmpegCommand(input: string, clips: Clip[], aspect: Aspect,
     labels.push(`[v${i}][a${i}]`);
   });
   let chain = `${labels.join('')}concat=n=${clips.length}:v=1:a=1[vcat][acat]`;
-  chain += `;[vcat]scale=${size}:force_original_aspect_ratio=decrease,pad=${size}:(ow-iw)/2:(oh-ih)/2${srtPath ? `,subtitles='${srtPath}'` : ''}[vout]`;
+  chain += `;[vcat]scale=${size}:force_original_aspect_ratio=decrease,pad=${size}:(ow-iw)/2:(oh-ih)/2${srtPath ? `,subtitles='${srtPath.replace(/\\/g,'/').replace(/:/g,'\\:').replace(/'/g,"\\'")}'` : ''}[vout]`;
   parts.push(chain);
   return ['ffmpeg','-y','-i',input,'-filter_complex',parts.join(';'),'-map','[vout]','-map','[acat]','-c:v','libx264','-preset','medium','-crf','19','-c:a','aac','-b:a','192k',output];
 }

@@ -1,5 +1,5 @@
 /**
- * Mobile UI internationalization (v0.7.2). Simplified Chinese (zh-CN) is the
+ * Mobile UI internationalization (v0.7.3). Simplified Chinese (zh-CN) is the
  * default; English and Filipino/Tagalog are fully switchable. The choice is
  * persisted in localStorage under the same key as the desktop app.
  * Every key carries ALL THREE languages — mobile/tests/i18n.test.ts enforces
@@ -124,6 +124,26 @@ export const STRINGS = {
   errNoWebAudioBgm: { zh: '此设备不支持 WebAudio，无法试听 BGM。', en: 'This device does not support WebAudio; BGM preview unavailable.', fil: 'Hindi sinusuportahan ng device na ito ang WebAudio; hindi available ang preview ng BGM.' },
   errNoWebAudioPlain: { zh: '此设备不支持 WebAudio。', en: 'This device does not support WebAudio.', fil: 'Hindi sinusuportahan ng device na ito ang WebAudio.' },
   errBgmInvalid: { zh: '音频文件不合规', en: 'Audio file not acceptable', fil: 'Hindi katanggap-tanggap ang audio file' },
+  // ---- v0.7.3: drag-drop / denoise / draft-apply / export difference ----
+  dropHint: { zh: '也可以把视频文件拖到预览区导入（平板/浏览器）；手机上请点「导入视频」。', en: 'You can also drag a video file onto the preview to import (tablet/browser); on phones tap “Import video”.', fil: 'Puwede mo ring i-drag ang video file sa preview para mag-import (tablet/browser); sa telepono i-tap ang “Mag-import ng video”.' },
+  dropNotVideo: { zh: '⚠ 不是视频文件，已拒绝导入：{names}。请拖入 MP4 / MOV / WebM / MKV 等视频。', en: '⚠ Not a video file — import refused: {names}. Please drop an MP4 / MOV / WebM / MKV video.', fil: '⚠ Hindi video file — tinanggihan ang pag-import: {names}. Mag-drop ng MP4 / MOV / WebM / MKV na video.' },
+  draftDirty: { zh: '● 有未应用的修改，点「应用」后才生效。', en: '● Unapplied changes — tap Apply to take effect.', fil: '● May hindi pa nailapat na pagbabago — i-tap ang Ilapat para umepekto.' },
+  draftApplied: { zh: '✅ 已应用，可撤销。', en: '✅ Applied — undoable.', fil: '✅ Nailapat — puwedeng i-undo.' },
+  undoBtn: { zh: '撤销', en: 'Undo', fil: 'I-undo' },
+  qikouPreview: { zh: '预计剪掉 {n} 段停顿 · 省时 {sec} 秒 · 剪后 {dur}（原 {orig}）。点「应用气口剪辑」才真正剪。', en: 'Will cut {n} pauses · saves {sec}s · result {dur} (from {orig}). Tap “Apply pause cuts” to actually cut.', fil: 'Puputulin ang {n} paghinto · makakatipid ng {sec}s · resulta {dur} (mula {orig}). I-tap ang “Ilapat ang pagputol” para talagang putulin.' },
+  qikouApply: { zh: '应用气口剪辑', en: 'Apply pause cuts', fil: 'Ilapat ang pagputol ng paghinto' },
+  denoiseTitle: { zh: '🔇 人声降噪', en: '🔇 Voice denoise', fil: '🔇 Pag-alis ng ingay sa boses' },
+  denoiseNote: { zh: '手机端用 WebAudio 实时链（高通、50/60Hz 电流声陷波、噪声门、人声均衡、压缩），预览与导出同步生效；与桌面版不同：桌面 MP4 走 FFmpeg 频谱降噪+响度统一，效果更强。风扇/电流/底噪这类稳定噪声去除效果好；动物叫、关门声、旁人说话只能减弱、无法完全消除。', en: 'Mobile uses a real-time WebAudio chain (high-pass, 50/60Hz hum notches, noise gate, voice EQ, compression) for both preview and export. Unlike desktop: desktop MP4 runs FFmpeg spectral denoise + loudness normalization and is stronger. Steady noise (fan/hum/hiss) is reduced well; sudden sounds (animal calls, doors, other voices) can only be reduced, not erased.', fil: 'Gumagamit ang mobile ng real-time WebAudio chain (high-pass, 50/60Hz hum notch, noise gate, voice EQ, compression) para sa preview at export. Iba sa desktop: FFmpeg spectral denoise + loudness normalization ang desktop MP4 at mas malakas ito. Mahusay na nababawasan ang steady noise (bentilador/hum/hiss); ang biglaang tunog (sigaw ng hayop, pinto, ibang boses) ay mababawasan lang, hindi mabubura.' },
+  denoiseLight: { zh: '轻', en: 'Light', fil: 'Mahina' },
+  denoiseStandard: { zh: '标准', en: 'Standard', fil: 'Karaniwan' },
+  denoiseStrong: { zh: '强力', en: 'Strong', fil: 'Malakas' },
+  denoiseStrength: { zh: '强度微调 {v}%', en: 'Fine strength {v}%', fil: 'Pinong lakas {v}%' },
+  denoiseABOriginal: { zh: '原声', en: 'Original', fil: 'Orihinal' },
+  denoiseABProcessed: { zh: '处理后', en: 'Processed', fil: 'Naproseso' },
+  denoiseApply: { zh: '应用降噪', en: 'Apply denoise', fil: 'Ilapat ang denoise' },
+  denoiseOff: { zh: '关闭已应用的降噪', en: 'Turn off applied denoise', fil: 'Patayin ang nailapat na denoise' },
+  denoiseAppliedState: { zh: '✅ 降噪已应用，导出会带上，可撤销。', en: '✅ Denoise applied — included in export, undoable.', fil: '✅ Nailapat ang denoise — kasama sa export, puwedeng i-undo.' },
+  exportDiffNote: { zh: '手机导出是实时渲染（耗时≈成片时长，格式取决于设备支持的 WebM/MP4）；桌面版 MP4 是 FFmpeg 快速导出，含强力降噪与字幕烧录。要更快/更强降噪请用桌面版。', en: 'Mobile export renders in real time (takes about the video length; WebM/MP4 depends on device support). Desktop MP4 is a fast FFmpeg export with strong denoise and burned subtitles. Use desktop for speed and stronger denoise.', fil: 'Real-time ang mobile export render (halos kasinghaba ng video; WebM/MP4 depende sa suporta ng device). Mabilis na FFmpeg export ang desktop MP4 na may malakas na denoise at naka-burn na subtitle. Gamitin ang desktop para sa bilis at mas malakas na denoise.' },
 } as const;
 
 export type I18nKey = keyof typeof STRINGS;

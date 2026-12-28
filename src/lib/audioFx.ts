@@ -8,6 +8,7 @@
  * approximation of LUFS, measured from the decoded audio.
  */
 export type VoicePreset = 'none' | 'clear' | 'warm' | 'broadcast';
+export type DenoiseLevel = 'light' | 'standard' | 'strong';
 export interface AudioFxSettings {
   enabled: boolean;          // A/B: false = dry bypass
   highPass: boolean;
@@ -19,12 +20,36 @@ export interface AudioFxSettings {
   normalize: boolean;
   targetLoudnessDb: number;  // RMS dBFS target, default -16
   bgmDucking: number;        // 0..1 duck amount for background-music sounds
+  denoiseLevel: DenoiseLevel; // v0.7.3 强力净化档位
+  denoiseStrength: number;    // 0..100 fine strength within the level
 }
 export const defaultAudioFx = (): AudioFxSettings => ({
   enabled: false, highPass: true, humNotch: 0, noiseReduction: 0.4,
   voicePreset: 'clear', compressor: 0.4, deEsser: 0.3,
   normalize: false, targetLoudnessDb: -16, bgmDucking: 0.5,
+  denoiseLevel: 'standard', denoiseStrength: 60,
 });
+/** Coerce untrusted/legacy audioFx JSON (old projects lack denoise fields). */
+export function coerceAudioFx(raw: any): AudioFxSettings {
+  const d = defaultAudioFx();
+  if (!raw || typeof raw !== 'object') return d;
+  const num = (v: any, fb: number, lo: number, hi: number) =>
+    typeof v === 'number' && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fb;
+  return {
+    enabled: raw.enabled === true,
+    highPass: raw.highPass !== false,
+    humNotch: raw.humNotch === 50 || raw.humNotch === 60 ? raw.humNotch : 0,
+    noiseReduction: num(raw.noiseReduction, d.noiseReduction, 0, 1),
+    voicePreset: ['none', 'clear', 'warm', 'broadcast'].includes(raw.voicePreset) ? raw.voicePreset : d.voicePreset,
+    compressor: num(raw.compressor, d.compressor, 0, 1),
+    deEsser: num(raw.deEsser, d.deEsser, 0, 1),
+    normalize: raw.normalize === true,
+    targetLoudnessDb: num(raw.targetLoudnessDb, d.targetLoudnessDb, -24, -8),
+    bgmDucking: num(raw.bgmDucking, d.bgmDucking, 0, 1),
+    denoiseLevel: ['light', 'standard', 'strong'].includes(raw.denoiseLevel) ? raw.denoiseLevel : d.denoiseLevel,
+    denoiseStrength: Math.round(num(raw.denoiseStrength, d.denoiseStrength, 0, 100)),
+  };
+}
 
 export interface AudioParams {
   highPassHz: number;
@@ -53,15 +78,18 @@ const EQ_PRESETS: Record<VoicePreset, { freq: number; gainDb: number; q: number 
 };
 /** Map user settings (0..1 sliders) to concrete DSP parameters. Pure. */
 export function audioParams(s: AudioFxSettings): AudioParams {
-  const nr = Math.min(1, Math.max(0, s.noiseReduction));
+  // v0.7.3: effective strength blends the legacy slider with level+strength
+  // so the preview chain is audibly stronger at 标准/强力 than the old chain.
+  const dp = denoiseParams(s);
+  const nr = Math.min(1, Math.max(0, Math.max(s.noiseReduction, dp.strength01)));
   const comp = Math.min(1, Math.max(0, s.compressor));
   return {
-    highPassHz: s.highPass ? 80 : 10,
+    highPassHz: s.highPass ? dp.highPassHz : 10,
     notchHz: s.humNotch === 50 || s.humNotch === 60 ? s.humNotch : null,
     // stronger reduction = gate opens only for louder signal, closes deeper
-    gateThresholdDb: -52 + nr * 22,          // -52 .. -30 dBFS
-    gateFloorGain: 0.25 * (1 - nr) + 0.02,   // 0.27 .. 0.02
-    shelfCutDb: -nr * 9,
+    gateThresholdDb: -54 + nr * 26,          // -54 .. -28 dBFS (stronger gate)
+    gateFloorGain: 0.18 * (1 - nr) * (1 - nr) + 0.004, // deep floor at strong
+    shelfCutDb: -nr * 14,
     eq: EQ_PRESETS[s.voicePreset] || [],
     compThresholdDb: -12 - comp * 18,        // -12 .. -30
     compRatio: 1 + comp * 7,                 // 1 .. 8
@@ -105,6 +133,8 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
   const input = ctx.createGain();
   const hp = ctx.createBiquadFilter(); hp.type = 'highpass';
   const notch = ctx.createBiquadFilter(); notch.type = 'notch'; notch.Q.value = 28;
+  const notch2 = ctx.createBiquadFilter(); notch2.type = 'notch'; notch2.Q.value = 28;
+  const notch3 = ctx.createBiquadFilter(); notch3.type = 'notch'; notch3.Q.value = 28;
   const gate = ctx.createGain();
   const analyser = ctx.createAnalyser(); analyser.fftSize = 1024;
   const shelf = ctx.createBiquadFilter(); shelf.type = 'lowshelf'; shelf.frequency.value = 220;
@@ -113,7 +143,7 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
   const comp = ctx.createDynamicsCompressor();
   const norm = ctx.createGain();
   const output = ctx.createGain();
-  input.connect(hp); hp.connect(notch); notch.connect(gate);
+  input.connect(hp); hp.connect(notch); notch.connect(notch2); notch2.connect(notch3); notch3.connect(gate);
   gate.connect(shelf); gate.connect(analyser);
   let node: AudioNode = shelf;
   for (const f of eqNodes) { node.connect(f); node = f; }
@@ -128,7 +158,7 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     const db = measureRmsDb(buf);
     const open = db > params.gateThresholdDb;
     const target = open ? 1 : params.gateFloorGain;
-    gate.gain.setTargetAtTime(target, ctx.currentTime, open ? 0.008 : 0.09);
+    gate.gain.setTargetAtTime(target, ctx.currentTime, open ? 0.004 : 0.06);
     raf = requestAnimationFrame(gateLoop);
   };
   gateLoop();
@@ -138,6 +168,10 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     hp.frequency.value = params.highPassHz;
     notch.frequency.value = params.notchHz ?? 50;
     notch.gain.value = params.notchHz ? -38 : 0;
+    notch2.frequency.value = (params.notchHz ?? 50) * 2;
+    notch2.gain.value = params.notchHz ? -30 : 0;
+    notch3.frequency.value = (params.notchHz ?? 50) * 3;
+    notch3.gain.value = params.notchHz ? -24 : 0;
     shelf.gain.value = params.shelfCutDb;
     eqNodes.forEach((f, i) => {
       const e = params.eq[i];
@@ -157,4 +191,79 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     input, output, setSettings,
     dispose: () => { disposed = true; cancelAnimationFrame(raf); try { input.disconnect(); output.disconnect(); } catch { /* noop */ } },
   };
+}
+
+/* ---------------- v0.7.3 强力人声净化 (denoise) ----------------
+ * Desktop export runs this as a real FFmpeg filter chain (bundled
+ * ffmpeg-static): highpass → 50/60Hz hum notches (fundamental + harmonics)
+ * → afftdn spectral denoise (noise tracking) → agate noise gate → voice
+ * EQ → acompressor → loudnorm (≈-16 LUFS) → alimiter (anti-clipping).
+ * Filter/option names verified against `ffmpeg -h filter=afftdn|agate|
+ * loudnorm|alimiter|acompressor|highpass|bandreject|equalizer` (system
+ * ffmpeg 9.1 and bundled ffmpeg-static 6.0 both expose them).
+ * Preview (WebAudio) approximates the same chain — afftdn has no WebAudio
+ * equivalent, so preview uses gate+EQ+notches; export is stronger.
+ * Honest limit: steady noise (fan/hum/white noise) is removed well;
+ * non-stationary sounds (animal calls, door slams, other voices) overlap
+ * speech spectra and can only be reduced, not erased. */
+export interface DenoiseParams {
+  strength01: number;      // effective 0..1 after level+slider mapping
+  highPassHz: number;
+  afftdnNr: number;        // afftdn noise_reduction (dB-ish, 0.01..97)
+  afftdnNf: number;        // afftdn noise_floor (-80..-20)
+  afftdnRf: number;        // afftdn residual_floor (-80..-20)
+  gateThreshold: number;   // agate threshold, linear 0..1
+  gateRange: number;       // agate range (max gain reduction floor)
+  gateRatio: number;
+  compThreshold: number;   // acompressor threshold, linear
+  compRatio: number;
+  loudnormI: number;       // integrated LUFS target
+}
+const LEVEL_BASE: Record<DenoiseLevel, number> = { light: 0.3, standard: 0.6, strong: 0.9 };
+export function denoiseParams(s: Pick<AudioFxSettings, 'denoiseLevel' | 'denoiseStrength' | 'targetLoudnessDb'>): DenoiseParams {
+  const base = LEVEL_BASE[s.denoiseLevel] ?? 0.6;
+  const slider = Math.min(100, Math.max(0, s.denoiseStrength ?? 60)) / 100;
+  // Level sets the centre; slider moves ±0.25 around it.
+  const strength01 = Math.min(1, Math.max(0.05, base + (slider - 0.6) * 0.625));
+  const k = strength01;
+  return {
+    strength01,
+    highPassHz: Math.round(70 + k * 50),                    // 70..120 Hz
+    afftdnNr: Math.round((8 + k * 26) * 10) / 10,           // 8..34
+    afftdnNf: Math.round(-46 + k * 24),                     // -39..-24 (measured sweep: nf must approach the room noise level)
+    afftdnRf: Math.round(-50 + k * 12),                     // -50..-38
+    gateThreshold: Math.round(Math.pow(10, (-42 + k * 16) / 20) * 10000) / 10000, // -42..-26 dBFS
+    gateRange: Math.round((0.12 - k * 0.1) * 1000) / 1000,  // 0.12..0.02 floor
+    gateRatio: Math.round((2 + k * 6) * 10) / 10,           // 2..8
+    compThreshold: Math.round(Math.pow(10, (-24 + k * 8) / 20) * 10000) / 10000,
+    compRatio: Math.round((2 + k * 3) * 10) / 10,           // 2..5
+    loudnormI: Math.min(-8, Math.max(-24, s.targetLoudnessDb ?? -16)),
+  };
+}
+/** FFmpeg audio filter chain (comma-joined, no labels) for the denoise. Pure. */
+export function buildDenoiseFilterChain(s: AudioFxSettings): string {
+  const p = denoiseParams(s);
+  const parts: string[] = [];
+  if (s.highPass) parts.push(`highpass=f=${p.highPassHz}:poles=2`);
+  if (s.humNotch === 50 || s.humNotch === 60) {
+    // fundamental + 2nd/3rd/4th harmonics, narrow Q so voice is untouched
+    for (const mult of [1, 2, 3, 4])
+      parts.push(`bandreject=f=${s.humNotch * mult}:width_type=q:width=28`);
+  }
+  // tn=0 measured: track_noise=1 defeats nf on ffmpeg 6.0 (noise unchanged)
+  parts.push(`afftdn=nr=${p.afftdnNr}:nf=${p.afftdnNf}:rf=${p.afftdnRf}:tn=0:ad=0.7`);
+  parts.push(`agate=threshold=${p.gateThreshold}:ratio=${p.gateRatio}:attack=5:release=180:range=${p.gateRange}:detection=rms`);
+  // voice EQ: cut mud, presence lift, gentle air (preset-scaled)
+  const eqScale = s.voicePreset === 'none' ? 0 : 1;
+  if (eqScale) {
+    parts.push('equalizer=f=250:width_type=q:width=0.8:g=-2.5');
+    parts.push('equalizer=f=3200:width_type=q:width=0.9:g=3');
+    parts.push(`equalizer=f=6500:width_type=q:width=1.6:g=${(-Math.min(1, Math.max(0, s.deEsser)) * 5).toFixed(1)}`);
+    parts.push('equalizer=f=9000:width_type=q:width=0.7:g=1.5');
+  }
+  parts.push(`acompressor=threshold=${p.compThreshold}:ratio=${p.compRatio}:attack=8:release=220:knee=2.8:makeup=1.4`);
+  if (s.normalize) parts.push(`loudnorm=I=${p.loudnormI}:TP=-1.5:LRA=11`);
+  parts.push('alimiter=limit=0.89:attack=5:release=60:level=false');
+  parts.push('aresample=48000');
+  return parts.join(',');
 }

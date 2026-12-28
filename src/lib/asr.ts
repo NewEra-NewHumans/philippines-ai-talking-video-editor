@@ -211,8 +211,13 @@ export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
 export interface DesktopBridge {
   isElectron: boolean;
   ffmpegExport?: (args: string[]) => Promise<any>;
+  ffmpegExportJob?: (job: { args: string[]; durationSec?: number;
+    tempFiles?: { token: string; ext: string; content?: string; contentBase64?: string }[] }) =>
+    Promise<{ ok: boolean; output?: string; error?: string }>;
+  onFfmpegProgress?: (cb: (p: { pct: number }) => void) => void;
+  showInFolder?: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   transcodePreview?: (filePath: string) => Promise<{ ok: boolean; url?: string; error?: string }>;
-  pickSavePath?: () => Promise<string | null>;
+  pickSavePath?: (defaultName?: string) => Promise<string | null>;
   getPathForFile?: (file: File) => string;
   asrCheck?: () => Promise<{ ok: boolean; python?: string; fasterWhisper?: string; cudaDevices?: number; error?: string }>;
   asrTranscribe?: (payload: {

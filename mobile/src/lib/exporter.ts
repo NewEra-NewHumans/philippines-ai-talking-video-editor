@@ -12,6 +12,7 @@ import { cueAtTime, totalDuration } from './cuts';
 import { detectExportFormat, exportCanvasSize, type ExportFormat } from './exportFormat';
 import { drawTitle, type TitleStyle } from './titles';
 import { bgmEnvelope, bgmLoopSec, renderBgmSamples, type BgmTrack } from './bgm';
+import { buildDenoiseChain, type DenoiseSettings } from './denoise';
 
 export interface ExportOptions {
   videoUrl: string;
@@ -23,6 +24,7 @@ export interface ExportOptions {
   bgmTrack: BgmTrack | null;      // 合成 BGM；与 bgmBuffer 二选一
   bgmBuffer: AudioBuffer | null;  // 自定义 BGM 解码结果
   bgmVolume: number;              // 0..1
+  denoise?: DenoiseSettings | null; // applied denoise (WebAudio chain)
   onProgress?: (ratio: number) => void;
   isCancelled?: () => boolean;
 }
@@ -121,7 +123,13 @@ export async function exportVideo(opts: ExportOptions): Promise<ExportResult> {
   }
   const voiceGain = audio.createGain();
   voiceGain.gain.value = 1;
-  voiceSource.connect(voiceGain).connect(dest);
+  if (opts.denoise?.enabled) {
+    const chain = buildDenoiseChain(audio, opts.denoise);
+    voiceSource.connect(chain.input);
+    chain.output.connect(voiceGain).connect(dest);
+  } else {
+    voiceSource.connect(voiceGain).connect(dest);
+  }
 
   // BGM：合成样本或自定义 buffer，循环 + 淡入淡出包络（定时更新增益）
   let bgmSource: AudioBufferSourceNode | null = null;

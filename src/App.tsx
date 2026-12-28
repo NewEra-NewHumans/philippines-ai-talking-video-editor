@@ -4,7 +4,9 @@ import { uid, fmt } from './lib/types';
 import { detectSilence, waveformPeaks, PRESETS, type Segment, type SilenceParams } from './lib/silence';
 import { parseSrt, cuesToSrt } from './lib/srt';
 import { generateDynamicZoom } from './lib/zoom';
-import { buildFfmpegCommand, heuristicCategory } from './lib/ffmpeg';
+import { heuristicCategory } from './lib/ffmpeg';
+import { buildMp4ExportCommand, buildAssSubtitles, EXPORT_SIZES, type ExportResolution } from './lib/exportMp4';
+import { classifyDrop, isDirty, isEditableTarget, isDeleteKey, removePlacement } from './lib/editing';
 import {
   LANGUAGE_MODES, LOCAL_MODELS, languageMode, defaultAsrSettings, encodeWav16k,
   transcribeCloud, desktopBridge, bytesToBase64, pickInstalledModel,
@@ -32,23 +34,23 @@ import {
   type FilterSettings, type BeautySettings,
 } from './lib/effects';
 import {
-  defaultBackground, applyChromaKey, applyMaskAlpha, smoothCenters, reframeKeyframes,
+  defaultBackground, coerceBackground, chromaEdgeParams, applyChromaKey, applyMaskAlpha, smoothCenters, reframeKeyframes,
   createSegmenter, createFaceDetector, type BackgroundSettings, type CenterSample,
 } from './lib/background';
 import { WHISPER_MODELS, formatBytes, defaultLocalOnlySettings } from './lib/localOnly';
 import { sanitizeEditable } from './lib/projectImport';
 import { newStallState, stallTick, type StallState } from './lib/playback';
 import {
-  defaultAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
+  defaultAudioFx, coerceAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
   type AudioFxSettings, type AudioChain,
 } from './lib/audioFx';
 import {
-  defaultQikou, coerceQikou, analyzeQikou, rippleClips, rippleRemapCues, rippleRemapItems,
+  defaultQikou, coerceQikou, analyzeQikou, qikouPreview, rippleClips, rippleRemapCues, rippleRemapItems,
   rippleMapTime, QIKOU_PRESETS, cuesSourceToTimeline,
   type QikouSettings, type QikouAnalysis,
 } from './lib/qikou';
 import {
-  VIRAL_RECIPE, SUBTITLE_PRESETS, shortPhraseCues, SCENE_ASSETS, sceneById, sceneSvgDataUrl,
+  SUBTITLE_PRESETS, shortPhraseCues, SCENE_ASSETS, sceneById, sceneSvgDataUrl,
   BGM_TRACKS, SFX_DEFS, renderBgmSamples, renderSfxSamples, encodeWavMono,
   planBroll, suggestCutTransitions, defaultImageGenSettings, generateImage,
   type ImageGenSettings,
@@ -58,8 +60,9 @@ import { analyzeSpeech, analyzeTone, recommendQikou, applyAdaptive, type SpeechA
 import { auditCues, fixCues, speechOnsets, estimateOffset, applyOffset, type AuditResult } from './lib/align';
 import { TITLE_TYPES, TITLE_STYLES, TITLE_LIBRARY, searchTitles, generateTitlesFromText, splitTitleLines, titleTokens, drawTitle, titleCategoryLabel, type TitleCandidate } from './lib/titles';
 import {
-  loadAutoUpdateCheck, saveAutoUpdateCheck, shouldShowUpdateBanner,
-  UPDATE_DISMISSED_KEY, type UpdateCheckResult,
+  loadAutoUpdateCheck, saveAutoUpdateCheck, shouldShowUpdateBannerV2, shouldShowUpdatePopup,
+  loadSnoozeUntil, saveSnoozeUntil, UPDATE_SNOOZE_MS, UPDATE_SOURCE_LABEL,
+  type UpdateCheckResult,
 } from './lib/update';
 
 /** Legacy plaintext API keys (pre-v0.7.1 localStorage). Captured synchronously
@@ -103,8 +106,8 @@ function mergeEditable(raw: any): Editable {
   return { ...b, ...s,
     filter: { ...b.filter, ...(s.filter as Partial<FilterSettings>) },
     beauty: { ...b.beauty, ...(s.beauty as Partial<BeautySettings>) },
-    audioFx: { ...b.audioFx, ...(s.audioFx as Partial<AudioFxSettings>) },
-    background: { ...b.background, ...(s.background as Partial<BackgroundSettings>), bgImageUrl: '' },
+    audioFx: coerceAudioFx(s.audioFx),
+    background: coerceBackground(s.background),
     qikou: coerceQikou(s.qikou),
   };
 }
@@ -144,7 +147,16 @@ export default function App() {
   const [titleQuery, setTitleQuery] = useState('');
   const [titleCat, setTitleCat] = useState('all');
   const [titleStyleId, setTitleStyleId] = useState(TITLE_STYLES[0]?.id || '');
-  const [cutFxOn, setCutFxOn] = useState(true);
+  // v0.7.3 draft/applied state (调节先草稿，点应用才生效，可撤销)
+  const [dragOver, setDragOver] = useState(false);
+  const dragCountRef = useRef(0);
+  const [selPlacement, setSelPlacement] = useState<string | null>(null);
+  const [scrubbing, setScrubbing] = useState(false);
+  const [exportRes, setExportRes] = useState<ExportResolution>('1080p');
+  const [mp4Busy, setMp4Busy] = useState(false);
+  const [mp4Pct, setMp4Pct] = useState(0);
+  const [mp4Path, setMp4Path] = useState('');
+  const scrubRef = useRef(0);
   const legacySecretsRef = useRef(readLegacySecrets());
   const [imgGen, setImgGen] = useState<ImageGenSettings>(() => {
     try {
@@ -274,35 +286,48 @@ export default function App() {
       });
     } finally { job.signal?.removeEventListener('abort', onAbort); }
   };
-  // ---- v0.7.1: in-app update (own GitHub releases; download needs a click) ----
+  // ---- in-app update (own GitHub releases; download needs a click) ----
+  // v0.7.3 fix: v0.7.1 checked once, 8s after launch, and swallowed every
+  // failure (GitHub API rate-limit = no banner, no message, no retry), and
+  // "稍后再说" dismissed that version forever. Now: check at 2.5s, retry
+  // once after 90s on failure, re-check every 6h while open, popup + banner
+  // on new version, snooze only suppresses the popup for 24h, and failures
+  // are always recorded for the Settings page.
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateMsg, setUpdateMsg] = useState('');
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updatePct, setUpdatePct] = useState<number | null>(null);
   const [autoUpdate, setAutoUpdate] = useState<boolean>(() => loadAutoUpdateCheck());
-  const [dismissedUpdate, setDismissedUpdate] = useState<string>(() => {
-    try { return localStorage.getItem(UPDATE_DISMISSED_KEY) || ''; } catch { return ''; }
-  });
-  async function checkUpdate(manual: boolean) {
-    if (!desktop?.updateCheck) { if (manual) setUpdateMsg(t('updateDesktopOnly')); return; }
+  const [snoozeUntil, setSnoozeUntil] = useState<number>(() => loadSnoozeUntil());
+  async function checkUpdate(manual: boolean): Promise<UpdateCheckResult | null> {
+    if (!desktop?.updateCheck) { if (manual) setUpdateMsg(t('updateDesktopOnly')); return null; }
     setUpdateBusy(true);
     if (manual) setUpdateMsg(t('updateChecking'));
     try {
       const r = await desktop.updateCheck(manual);
       setUpdateResult(r);
       if (r?.ok) {
-        setUpdateMsg(r.updateAvailable
+        setUpdateMsg((r.updateAvailable
           ? t('updateAvailable', { version: r.version, current: r.currentVersion })
-          : t('updateUpToDate', { version: r.currentVersion }));
-      } else if (manual) {
+          : t('updateUpToDate', { version: r.currentVersion }))
+          + (r.fallback ? ` ${t('updateFallbackNote')}` : ''));
+      } else {
+        // Never silent: Settings shows the reason (rate limit / network).
         setUpdateMsg(r?.error || '');
-      } // automatic check failures stay silent (no popup, no banner)
+      }
+      return r;
     } catch (e: any) {
-      if (manual) setUpdateMsg(String(e?.message || e));
+      setUpdateMsg(String(e?.message || e));
+      return null;
     } finally { setUpdateBusy(false); }
   }
   async function downloadUpdate() {
     if (!desktop?.updateDownload) { setUpdateMsg(t('updateDesktopOnly')); return; }
+    if (updateResult?.fallback || !updateResult?.asset) {
+      setUpdateMsg(t('updateFallbackNote'));
+      desktop?.updateOpenPage?.();
+      return;
+    }
     setUpdateBusy(true); setUpdatePct(0);
     try {
       const r = await desktop.updateDownload();
@@ -321,32 +346,55 @@ export default function App() {
       setUpdateMsg(String(e?.message || e));
     } finally { setUpdateBusy(false); setUpdatePct(null); }
   }
-  useEffect(() => { // delayed automatic check once after launch (version only)
+  function snoozeUpdate() {
+    const until = Date.now() + UPDATE_SNOOZE_MS;
+    setSnoozeUntil(until); saveSnoozeUntil(until);
+  }
+  useEffect(() => { // automatic check on launch (default ON, version only)
     if (!desktop?.updateCheck || !loadAutoUpdateCheck()) return;
-    const timer = setTimeout(() => { checkUpdate(false); }, 8000);
-    return () => clearTimeout(timer);
+    let retry: number | undefined;
+    const timer = setTimeout(async () => {
+      const r = await checkUpdate(false);
+      if (!r?.ok) retry = window.setTimeout(() => { checkUpdate(false); }, 90_000);
+    }, 2500);
+    const interval = setInterval(() => { checkUpdate(false); }, 6 * 60 * 60 * 1000);
+    return () => { clearTimeout(timer); if (retry) clearTimeout(retry); clearInterval(interval); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
     desktop?.onUpdateProgress?.((p: any) => setUpdatePct(p.pct));
+    desktop?.onFfmpegProgress?.((p: any) => setMp4Pct(p.pct));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const updateBanner = shouldShowUpdateBanner(updateResult, dismissedUpdate) ? (
+  const updateBanner = shouldShowUpdateBannerV2(updateResult) ? (
     <div className="update-banner">
       <span>⬆️ {t('updateAvailable', { version: updateResult!.version!, current: updateResult!.currentVersion! })}
-        {updateResult!.asset ? ` · ${updateResult!.asset.name}` : ` · ${t('updateNoAsset')}`}
+        {updateResult!.fallback ? ` · ${t('updateFallbackNote')}`
+          : updateResult!.asset ? ` · ${updateResult!.asset.name}` : ` · ${t('updateNoAsset')}`}
         {updateResult!.asset && !updateResult!.asset.digestPresent ? ` · ${t('updateDigestMissing')}` : ''}</span>
       <span style={{ flex: 1 }} />
       {updatePct != null && <span>{t('updateDownloading', { pct: updatePct })}</span>}
-      {updateResult!.asset?.digestPresent && (updatePct != null
+      {updatePct != null
         ? <button onClick={() => desktop?.updateCancel?.()}>{t('updateCancelBtn')}</button>
         : <button className="primary" disabled={updateBusy} onClick={downloadUpdate}>
-            {updateResult!.asset.manual ? t('updateDownloadManualBtn') : t('updateDownloadBtn')}</button>)}
+            {updateResult!.asset?.manual || updateResult!.fallback ? t('updateDownloadManualBtn') : t('updateDownloadBtn')}</button>}
       <button onClick={() => desktop?.updateOpenPage?.()}>{t('updateOpenPage')}</button>
-      <button onClick={() => {
-        setDismissedUpdate(updateResult!.version!);
-        try { localStorage.setItem(UPDATE_DISMISSED_KEY, updateResult!.version!); } catch { /* ignore */ }
-      }}>{t('updateDismiss')}</button>
+    </div>
+  ) : null;
+  const updatePopup = shouldShowUpdatePopup(updateResult, Date.now(), snoozeUntil) ? (
+    <div className="modal-overlay" role="dialog" aria-modal="true">
+      <div className="modal-card">
+        <h3>{t('updatePopupTitle', { version: updateResult!.version! })}</h3>
+        <p className="muted">{t('updatePopupBody', { current: updateResult!.currentVersion!, repo: UPDATE_SOURCE_LABEL })}</p>
+        {updateResult!.fallback && <p className="muted">{t('updateFallbackNote')}</p>}
+        {updatePct != null && <p className="muted">{t('updateDownloading', { pct: updatePct })}</p>}
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button onClick={snoozeUpdate}>{t('updateSnooze')}</button>
+          <button onClick={() => desktop?.updateOpenPage?.()}>{t('updateOpenPage')}</button>
+          <button className="primary" disabled={updateBusy} onClick={downloadUpdate}>
+            {updateResult!.asset?.manual || updateResult!.fallback ? t('updateDownloadManualBtn') : t('updateDownloadBtn')}</button>
+        </div>
+      </div>
     </div>
   ) : null;
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -412,6 +460,80 @@ export default function App() {
 
   // autosave (project JSON only; media files themselves are never modified or copied)
   useEffect(() => { const t = setTimeout(() => localStorage.setItem('ph-autosave', JSON.stringify({ projectId, projectName, createdAt, ed })), 600); return () => clearTimeout(t); }, [ed, projectName, projectId, createdAt]);
+
+  /* ---- v0.7.3 drag-drop import (whole window) + timeline Delete key ---- */
+  function handleDropFiles(files: FileList | File[]) {
+    const { videos, rejected } = classifyDrop(Array.from(files as ArrayLike<File>));
+    const rejectedNames = rejected.map(f => f.name).join(', ');
+    if (videos.length > 1) {
+      addBatchFiles(videos);
+      setView('batch');
+      setNotice(t('dropMultiBatch', { n: videos.length })
+        + (rejected.length ? ` ${t('dropSomeRejected', { names: rejectedNames })}` : ''));
+    } else if (videos.length === 1) {
+      importVideo(videos[0]);
+      if (rejected.length) setNotice(t('dropSomeRejected', { names: rejectedNames }));
+    } else if (rejected.length) {
+      setNotice(t('dropNotVideo', { names: rejectedNames }));
+      setBatchNotice(t('dropNotVideo', { names: rejectedNames }));
+    }
+  }
+  const dropHandlerRef = useRef(handleDropFiles);
+  dropHandlerRef.current = handleDropFiles;
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    const onEnter = (e: DragEvent) => { if (!hasFiles(e)) return; e.preventDefault(); dragCountRef.current++; setDragOver(true); };
+    const onOver = (e: DragEvent) => { if (hasFiles(e)) e.preventDefault(); };
+    const onLeave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      dragCountRef.current = Math.max(0, dragCountRef.current - 1);
+      if (dragCountRef.current === 0) setDragOver(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragCountRef.current = 0; setDragOver(false);
+      if (e.dataTransfer?.files.length) dropHandlerRef.current(e.dataTransfer.files);
+    };
+    window.addEventListener('dragenter', onEnter);
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onEnter);
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, []);
+  const deletePlacementRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!isDeleteKey(e.key) || isEditableTarget(e.target)) return;
+      deletePlacementRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  function deleteSelectedPlacement() {
+    if (!selPlacement) return;
+    const pl = ed.placements.find(x => x.id === selPlacement);
+    if (!pl) { setSelPlacement(null); return; }
+    patch({ placements: removePlacement(ed.placements, selPlacement) });
+    setSelPlacement(null);
+    setNotice(t('soundDeleted'));
+  }
+  deletePlacementRef.current = deleteSelectedPlacement;
+  /** Scrub seek: playhead + preview frame follow while dragging (throttled
+   *  video seeks so dragging stays smooth; final position always lands). */
+  function scrubSeek(time: number, final = false) {
+    const clamped = Math.max(0, Math.min(total || 0, time));
+    setPlayhead(clamped);
+    const now = performance.now();
+    if (!final && now - scrubRef.current < 70) return;
+    scrubRef.current = now;
+    seek(clamped);
+  }
 
   function timelineToSource(t: number): { idx: number; src: number } {
     for (let i = 0; i < ed.clips.length; i++) { const c = ed.clips[i], len = c.out - c.in; if (t < clipStarts[i] + len || i === ed.clips.length - 1) return { idx: i, src: c.in + Math.max(0, Math.min(len, t - clipStarts[i])) }; }
@@ -790,7 +912,7 @@ export default function App() {
     }
   }
   function useBgmPad(snd: SoundItem) {
-    const pl = makeBgmPlacement(snd.id, snd.name, { volume: VIRAL_RECIPE.bgmVolume, fadeIn: 1, fadeOut: 2, duck: true });
+    const pl = makeBgmPlacement(snd.id, snd.name, { volume: 0.16, fadeIn: 1, fadeOut: 2, duck: true });
     patch({ placements: [...ed.placements.filter(x => !(x.loop && x.start === 0)), pl] });
     setNotice(t('soundPlaced', { name: snd.name, time: fmt(0) }));
   }
@@ -825,8 +947,8 @@ export default function App() {
   }
   function applyAdaptiveRec() {
     if (!adaptive) return;
-    setQikou(applyAdaptive(ed.qikou, adaptive.rec));
-    setNotice(t('adaptiveApplied'));
+    setQikou(applyAdaptive(qikouDraft, adaptive.rec));
+    setNotice(`${t('adaptiveApplied')} ${t('draftDirty')}`);
   }
 
   /* ---- v0.7 subtitle alignment ---- */
@@ -885,20 +1007,11 @@ export default function App() {
         return { scale: a.scale + (b.scale - a.scale) * e, x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e }; } }
     return { scale: 1, x: 0, y: 0 };
   }, [ed.keyframes, playhead]);
-  function applyDynZoom(intensity = dynZoom.intensity) {
-    if (!peaks.length || !source) { setNotice(t('importForAudio')); return; }
-    const gen = generateDynamicZoom(peaks, source.duration, { intensity })
-      .map(k => ({ ...k, time: sourceToTimeline(k.time) ?? k.time }));
-    patch({ keyframes: [...ed.keyframes.filter(k => k.source !== 'dynzoom'), ...gen] });
-    setNotice(t('dynZoomDone', { n: gen.length }));
+  function genDynZoomKeyframes(intensity: number, kept?: { start: number; end: number }[]) {
+    if (!peaks.length || !source) return [];
+    return generateDynamicZoom(peaks, source.duration, { intensity })
+      .map(k => ({ ...k, time: kept ? rippleMapTime(k.time, kept) : (sourceToTimeline(k.time) ?? k.time) }));
   }
-  const dynZoomAutoRef = useRef('');
-  useEffect(() => { // AI快剪默认开启动态缩放：导入后自动生成一次
-    if (mode === 'quick' && dynZoom.enabled && peaks.length && source
-      && dynZoomAutoRef.current !== source.url) {
-      dynZoomAutoRef.current = source.url; applyDynZoom();
-    }
-  }, [mode, peaks, source]); // eslint-disable-line
   function addKeyframe(scale: number, x = 0, y = 0) {
     const rest = ed.keyframes.filter(k => Math.abs(k.time - playhead) > 0.05);
     patch({ keyframes: [...rest, { id: uid(), time: playhead, scale, x, y }] });
@@ -933,7 +1046,7 @@ export default function App() {
     const ctx = cv.getContext('2d')!;
     const stream = cv.captureStream(30);
     try { // route element audio (through voice-enhance chain when on) into the recording
-      const graph = ensureAudioGraph(true);
+      const graph = ensureAudioGraph(true, true);
       if (!graph) throw new Error('no-audio');
       const dest = graph.ctx.createMediaStreamDestination();
       if (ed.audioFx.enabled) graph.chain.output.connect(dest);
@@ -949,7 +1062,7 @@ export default function App() {
     rec.start(200); v.play(); setPlaying(true);
     const placementAudios: HTMLAudioElement[] = [];
     try {
-      const graph = ensureAudioGraph(true);
+      const graph = ensureAudioGraph(true, true);
       const dest = (window as any).__phExportDest as MediaStreamAudioDestinationNode | undefined;
       if (graph && dest) {
         for (const pl of ed.placements) {
@@ -1083,44 +1196,185 @@ export default function App() {
   const playheadRef = useRef(0); playheadRef.current = playhead;
   const transformRef = useRef(transform); transformRef.current = transform;
   const cueRef = useRef(activeCue); cueRef.current = activeCue;
-  const ffmpegCmd = source ? buildFfmpegCommand(source.name, ed.clips, ed.aspect, ed.cues.length ? 'subtitles.srt' : null, 'output.mp4').join(' ') : '';
+  /** Desktop MP4 export via bundled FFmpeg (main-process job). Includes
+   *  applied 气口 cuts, applied denoise chain, burned subtitles/titles and
+   *  BGM/SFX mixing; canvas-only effects stay WebM (stated in the UI). */
+  async function exportMp4() {
+    const desktop = desktopBridge();
+    if (!desktop?.ffmpegExportJob) { setNotice(t('exportDesktopOnly')); return; }
+    if (!fileRef.current || !source || !ed.clips.length) { setNotice(t('importVideoFirst')); return; }
+    const sourcePath = desktop.getPathForFile?.(fileRef.current) || '';
+    if (!sourcePath) { setNotice(t('exportNeedSourcePath')); return; }
+    const picked = desktop.pickSavePath ? await desktop.pickSavePath(`${projectName || 'output'}.mp4`) : null;
+    if (!picked) return; // user cancelled
+    setMp4Busy(true); setMp4Pct(0); setMp4Path('');
+    try {
+      const timelineCues = ed.cuesTimeline ? ed.cues : cuesSourceToTimeline(ed.cues, ed.clips);
+      const tempFiles: { token: string; ext: string; content?: string; contentBase64?: string }[] = [];
+      let assToken: string | null = null;
+      if (timelineCues.length || ed.titles.length) {
+        assToken = '__PH_TMP_ASS__';
+        tempFiles.push({
+          token: assToken, ext: '.ass',
+          content: buildAssSubtitles(timelineCues, ed.titles, {
+            width: EXPORT_SIZES[ed.aspect][exportRes][0],
+            height: EXPORT_SIZES[ed.aspect][exportRes][1],
+            subColor: ed.subColor, subBottomPct: ed.subBottom, subStyle: ed.subStyle,
+          }),
+        });
+      }
+      const extraInputs: { path: string; loop: boolean }[] = [];
+      const placements: { inputIndex: number; start: number; volume: number; fadeIn: number; fadeOut: number; loop: boolean; duration: number }[] = [];
+      const skipped: string[] = [];
+      for (const pl of ed.placements) {
+        const snd = sounds.find(x => x.id === pl.soundId);
+        if (!snd) { skipped.push(pl.name); continue; }
+        try {
+          const buf = await (await fetch(snd.url)).arrayBuffer();
+          if (buf.byteLength > 38 * 1024 * 1024) { skipped.push(pl.name); continue; }
+          const ext = /\.(mp3|wav|m4a|aac|ogg)$/i.exec(snd.name)?.[0]?.toLowerCase()
+            || (snd.format === 'mp3' ? '.mp3' : snd.format === 'wav' ? '.wav' : snd.format === 'ogg' ? '.ogg' : '.wav');
+          const token = `__PH_TMP_SND${extraInputs.length}__`;
+          tempFiles.push({ token, ext, contentBase64: bytesToBase64(new Uint8Array(buf)) });
+          placements.push({
+            inputIndex: 1 + extraInputs.length, start: pl.start, volume: pl.volume,
+            fadeIn: pl.fadeIn, fadeOut: pl.fadeOut,
+            loop: !!pl.loop || snd.category === 'bgm', duration: snd.duration,
+          });
+          extraInputs.push({ path: token, loop: !!pl.loop || snd.category === 'bgm' });
+        } catch { skipped.push(pl.name); }
+      }
+      const args = buildMp4ExportCommand({
+        input: sourcePath, clips: ed.clips, aspect: ed.aspect, resolution: exportRes,
+        assToken, audioFx: ed.audioFx, extraInputs, placements,
+        totalSec: total, output: picked,
+      });
+      const r = await desktop.ffmpegExportJob({ args, durationSec: total, tempFiles });
+      if (r.ok) {
+        setMp4Path(picked); setMp4Pct(100);
+        setNotice(t('exportMp4Done', { path: picked })
+          + (skipped.length ? ` ${t('exportSkippedSounds', { names: skipped.join(', ') })}` : ''));
+      } else {
+        setNotice(t('exportMp4Failed', { msg: r.error || '' }));
+      }
+    } catch (err) {
+      setNotice(t('exportMp4Failed', { msg: String((err as Error)?.message || err) }));
+    }
+    setMp4Busy(false);
+  }
 
   /* ================= 气口 / background / effects / audio ================= */
   const patchQuiet = (p: Partial<Editable>) => setEd(prev => ({ ...prev, ...p }));
   const [qikouOpen, setQikouOpen] = useState(true);
   const [qikouAnalysis, setQikouAnalysis] = useState<QikouAnalysis | null>(null);
+  // v0.7.3: one shared draft for Quick presets + 气口 panel. Adjusting only
+  // updates the draft + live preview (counts/time saved/timeline marks);
+  // nothing is cut until 应用气口剪辑. ed.qikou = last applied settings.
+  const [qikouDraft, setQikouDraft] = useState<QikouSettings>(() => ed.qikou);
+  const [qikouApplied, setQikouApplied] = useState(false);
+  const qikouDirty = isDirty(qikouDraft, ed.qikou);
   function setQikou(p: Partial<QikouSettings>) {
-    const qikou = coerceQikou({ ...ed.qikou, ...p });
-    patchQuiet({ qikou });
-    // also persist as batch recipe defaults
-    try { localStorage.setItem('ph-qikou-defaults', JSON.stringify(qikou)); } catch { /* quota */ }
-    setQikouAnalysis(null);
+    setQikouDraft(prev => coerceQikou({ ...prev, ...p }));
+    setQikouApplied(false);
   }
+  const qikouDraftRef = useRef(qikouDraft); qikouDraftRef.current = qikouDraft;
+  async function computeQikouAnalysis(settings: QikouSettings): Promise<QikouAnalysis | null> {
+    if (!fileRef.current) return null;
+    const { samples, sampleRate } = await decodeAudio(fileRef.current);
+    const cuesForGaps = edRef.current.cuesTimeline ? [] : edRef.current.cues;
+    return analyzeQikou(samples, sampleRate, settings, cuesForGaps);
+  }
+  // Live preview: recompute (debounced) whenever the draft changes.
+  useEffect(() => {
+    if (!source || !fileRef.current) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      computeQikouAnalysis(qikouDraftRef.current).then(r => {
+        if (!cancelled && r) {
+          setQikouAnalysis(r);
+          setSilResult({ silence: r.silence, kept: r.kept });
+        }
+      }).catch(() => { /* preview is best-effort; apply re-checks */ });
+    }, 300);
+    return () => { cancelled = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qikouDraft, source]);
   async function analyzeQikouRun() {
     if (!fileRef.current) { setNotice(t('importVideoFirst')); return; }
     setBusy(t('qikouAnalyzing'));
     try {
-      const { samples, sampleRate } = await decodeAudio(fileRef.current);
-      const cuesForGaps = ed.cuesTimeline ? [] : ed.cues; // gap sync needs source-time cues
-      const r = analyzeQikou(samples, sampleRate, ed.qikou, cuesForGaps);
-      setQikouAnalysis(r);
-      setSilResult({ silence: r.silence, kept: r.kept });
-      setNotice(r.silence.length
-        ? t('qikouSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec), orig: fmt(r.durationSec) })
-        : t('qikouNoGaps'));
+      const r = await computeQikouAnalysis(qikouDraft);
+      if (r) {
+        setQikouAnalysis(r);
+        setSilResult({ silence: r.silence, kept: r.kept });
+        setNotice(r.silence.length
+          ? t('qikouSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec), orig: fmt(r.durationSec) })
+          : t('qikouNoGaps'));
+      }
     } catch { setNotice(t('analysisFailed')); }
     setBusy('');
   }
-  function applyQikou() {
-    const r = qikouAnalysis;
+  async function applyQikou() {
+    if (!fileRef.current) { setNotice(t('importVideoFirst')); return; }
+    const r = await computeQikouAnalysis(qikouDraft).catch(() => null) || qikouAnalysis;
     if (!r || !r.silence.length) { setNotice(t('qikouNoGaps')); return; }
     // ONE commit = one undo step for the whole ripple cut
-    commit({ ...ed, ...rippleAll(r.kept, rippleClips(ed.clips, r.kept)) });
+    commit({ ...ed, qikou: qikouDraft, ...rippleAll(r.kept, rippleClips(ed.clips, r.kept)) });
+    try { localStorage.setItem('ph-qikou-defaults', JSON.stringify(qikouDraft)); } catch { /* quota */ }
+    setQikouAnalysis(null);
+    setQikouApplied(true);
     seek(0);
     setNotice(t('cutsAppliedSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec) }));
   }
+  const qikouPrev = qikouPreview(qikouAnalysis);
+  const qikouPreviewBox = (
+    <div className="draft-box">
+      {qikouPrev && qikouPrev.hasCuts
+        ? <p className="muted" style={{ margin: 0 }}>{t('qikouPreview', { n: qikouPrev.cutCount, sec: qikouPrev.savedSec.toFixed(1), dur: fmt(qikouPrev.keptSec), orig: fmt(qikouPrev.durationSec) })}</p>
+        : source ? <p className="muted" style={{ margin: 0 }}>{t('qikouPreviewNone')}</p> : null}
+      {qikouPrev?.overcut && <p className="muted" style={{ margin: '4px 0 0' }}>{t('qikouOvercut')}</p>}
+      {qikouDirty
+        ? <p className="draft-dirty">{t('draftDirty')}</p>
+        : qikouApplied ? <p className="draft-applied">{t('draftApplied')}</p> : null}
+    </div>
+  );
 
-  /* ---- v0.6 爆款配方 / B-roll / 内置素材 / AI 生图 ---- */
+  /* ---- v0.7.3 AI quick-edit draft/apply (气口 draft shared above) ---- */
+  interface QuickDraft { subColor: string; subSize: number; dynZoomEnabled: boolean; dynZoomIntensity: number; cutFx: boolean; }
+  const [quickDraft, setQuickDraft] = useState<QuickDraft>(() => ({
+    subColor: ed.subColor, subSize: ed.subSize,
+    dynZoomEnabled: true, dynZoomIntensity: 1, cutFx: true,
+  }));
+  const [quickApplied, setQuickApplied] = useState<QuickDraft | null>(null);
+  const quickDirty = isDirty(quickDraft, quickApplied) || qikouDirty;
+  async function applyQuick() {
+    let next: Editable = { ...ed, subColor: quickDraft.subColor, subSize: quickDraft.subSize, qikou: qikouDraft };
+    let kept: { start: number; end: number }[] | undefined;
+    if (fileRef.current) {
+      const r = await computeQikouAnalysis(qikouDraft).catch(() => null);
+      if (r && r.silence.length) {
+        kept = r.kept;
+        next = { ...next, ...rippleAll(r.kept, rippleClips(ed.clips, r.kept)) };
+        setQikouAnalysis(null);
+        setQikouApplied(true);
+        try { localStorage.setItem('ph-qikou-defaults', JSON.stringify(qikouDraft)); } catch { /* quota */ }
+      }
+    }
+    if (quickDraft.dynZoomEnabled) {
+      const gen = genDynZoomKeyframes(quickDraft.dynZoomIntensity, kept);
+      if (gen.length) next = { ...next, keyframes: [...next.keyframes.filter(k => k.source !== 'dynzoom'), ...gen] };
+    } else {
+      next = { ...next, keyframes: next.keyframes.filter(k => k.source !== 'dynzoom') };
+    }
+    setDynZoom({ enabled: quickDraft.dynZoomEnabled, intensity: quickDraft.dynZoomIntensity });
+    if (quickDraft.cutFx && next.clips.length >= 2) next = applyCutFx(next);
+    commit(next);
+    setQuickApplied({ ...quickDraft });
+    seek(0);
+    setNotice(t('quickApplied'));
+  }
+
+  /* ---- B-roll / 内置素材 / AI 生图 ---- */
   const builtinSoundCache = useRef<Map<string, SoundItem>>(new Map());
   function builtinBgmSound(trackId: string): SoundItem {
     const cached = builtinSoundCache.current.get(trackId);
@@ -1199,51 +1453,6 @@ export default function App() {
     return { ...base, placements,
       clips: base.clips.map((c, i) => ({ ...c, transition: transitions[i], transitionDur: 0.35 })) };
   }
-  /** P0 one-click viral recipe: strong 气口 + 120% framing + yellow short
-   *  subtitles + loudness -16 + BGM pad + semantic B-roll. One undo step. */
-  async function applyViralRecipe() {
-    if (!fileRef.current || !source) { setNotice(t('importVideoFirst')); return; }
-    setBusy(t('qikouAnalyzing'));
-    try {
-      const { samples, sampleRate } = await decodeAudio(fileRef.current);
-      const qikou = coerceQikou({ ...ed.qikou, ...VIRAL_RECIPE.qikou, syncSubtitleGaps: true });
-      const cuesForGaps = ed.cuesTimeline ? [] : ed.cues;
-      const r = analyzeQikou(samples, sampleRate, qikou, cuesForGaps);
-      setQikouAnalysis(r);
-      const nextClips = rippleClips(ed.clips, r.kept);
-      const rippled = rippleAll(r.kept, nextClips);
-      const keptTotal = nextClips.reduce((a, c) => a + c.out - c.in, 0);
-      // subtitles: short-phrase yellow preset (emphasis lines stay whole)
-      const cues = shortPhraseCues(rippled.cues);
-      // framing: 120% base + dynamic zoom around it
-      const dyn = peaks.length
-        ? generateDynamicZoom(peaks, source.duration, { intensity: dynZoom.intensity, baseScale: VIRAL_RECIPE.baseScale })
-            .map(k => ({ ...k, time: rippleMapTime(k.time, r.kept) }))
-        : [{ id: uid(), time: 0, scale: VIRAL_RECIPE.baseScale, x: 0, y: 0, source: 'dynzoom' }];
-      // BGM pad + loudness
-      const bgm = builtinBgmSound(BGM_TRACKS[0].id);
-      const placements = [...rippled.placements.filter(pl => pl.soundId !== bgm.id),
-        { id: uid(), soundId: bgm.id, name: bgm.name, start: 0,
-          volume: VIRAL_RECIPE.bgmVolume, fadeIn: 1, fadeOut: 2 }];
-      // semantic B-roll from the (already ripple-aligned) cues
-      const plan = cues.length ? planBroll(cues, keptTotal) : [];
-      let next: Editable = { ...ed, ...rippled, cues, qikou, aspect: VIRAL_RECIPE.aspect,
-        subStyle: 'viral', subColor: SUBTITLE_PRESETS.viral.color,
-        subSize: SUBTITLE_PRESETS.viral.sizePx, subBottom: SUBTITLE_PRESETS.viral.bottomPct,
-        keyframes: [...ed.keyframes.filter(k => k.source !== 'dynzoom'), ...dyn],
-        placements, broll: [...rippled.broll, ...plan].sort((a, b) => a.start - b.start),
-        audioFx: { ...ed.audioFx, enabled: true, normalize: true,
-          targetLoudnessDb: VIRAL_RECIPE.targetLoudnessDb, bgmDucking: VIRAL_RECIPE.bgmDucking } };
-      if (cutFxOn) next = applyCutFx(next);
-      commit(next);
-      seek(0);
-      setNormGainDb(normalizationGainDb(samples, VIRAL_RECIPE.targetLoudnessDb));
-      setNotice(cues.length
-        ? t('viralApplied', { sec: r.savedSec.toFixed(1), dur: fmt(keptTotal), n: plan.length })
-        : t('viralNeedCues'));
-    } catch { setNotice(t('analysisFailed')); }
-    setBusy('');
-  }
   const activeBroll = ed.broll.find(b => playhead >= b.start && playhead <= b.end) || null;
   const brollImageUrl = (b: BrollItem) => b.imageUrl
     || (sceneById(b.assetId) ? sceneSvgDataUrl(sceneById(b.assetId)!) : '');
@@ -1314,13 +1523,13 @@ export default function App() {
         const result = segmenterRef.current.segmentForVideo(v, performance.now());
         const mask = result?.confidenceMasks?.[0];
         if (mask) {
-          applyMaskAlpha(img.data, mask.getAsFloat32Array(), mask.width, mask.height, fg.width, fg.height);
+          applyMaskAlpha(img.data, mask.getAsFloat32Array(), mask.width, mask.height, fg.width, fg.height, bg);
           mask.close?.();
         }
         result?.close?.();
       } catch { /* keep frame; status already shown */ }
     } else {
-      applyChromaKey(img.data, bg.keyColor, bg.tolerance, bg.feather, bg.spill);
+      { const ce = chromaEdgeParams(bg); applyChromaKey(img.data, bg.keyColor, ce.tolerance, ce.feather, bg.spill); }
     }
     fctx.putImageData(img, 0, 0);
     ctx.drawImage(fg, 0, 0, cv.width, cv.height);
@@ -1394,46 +1603,79 @@ export default function App() {
     setReframeStatus('');
   }
 
-  /* ---- audio enhance chain ---- */
+  /* ---- audio enhance / denoise chain (draft + A/B preview + apply) ---- */
   const audioChainRef = useRef<AudioChain | null>(null);
   const stickerImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [normGainDb, setNormGainDb] = useState(0);
-  function ensureAudioGraph(force = false): { ctx: AudioContext; chain: AudioChain } | null {
+  const [audioDraft, setAudioDraft] = useState<AudioFxSettings>(() => ed.audioFx);
+  const [abMode, setAbMode] = useState<'original' | 'processed'>('processed');
+  const abModeRef = useRef(abMode); abModeRef.current = abMode;
+  const audioDraftRef = useRef(audioDraft); audioDraftRef.current = audioDraft;
+  const audioDirty = isDirty(audioDraft, ed.audioFx);
+  /** Effective preview settings: draft through the chain, or dry original. */
+  function previewFx(): AudioFxSettings {
+    return abModeRef.current === 'processed'
+      ? { ...audioDraftRef.current, enabled: true }
+      : { ...audioDraftRef.current, enabled: false };
+  }
+  function ensureAudioGraph(force = false, useApplied = false): { ctx: AudioContext; chain: AudioChain } | null {
     const v = videoRef.current;
     if (!v) return null;
+    const fx = useApplied ? edRef.current.audioFx : previewFx();
     // Default preview is direct/native audio: never hijack the element into
-    // WebAudio unless voice-enhance is on (or export forces capture). A
+    // WebAudio unless processing is on (or export forces capture). A
     // suspended context otherwise silences preview (v0.6.0 report).
-    if (!force && !edRef.current.audioFx.enabled && !mediaSrcRef.current) return null;
+    if (!force && !fx.enabled && !mediaSrcRef.current) return null;
     if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
     const actx = audioCtxRef.current;
     if (!mediaSrcRef.current) mediaSrcRef.current = actx.createMediaElementSource(v);
     if (!audioChainRef.current) {
-      audioChainRef.current = buildAudioChain(actx, edRef.current.audioFx);
+      audioChainRef.current = buildAudioChain(actx, fx);
       audioChainRef.current.output.connect(actx.destination);
     }
-    // route: source → chain (wet) or source → destination (dry A/B)
     try { mediaSrcRef.current.disconnect(); } catch { /* noop */ }
-    if (edRef.current.audioFx.enabled) mediaSrcRef.current.connect(audioChainRef.current.input);
+    if (fx.enabled) mediaSrcRef.current.connect(audioChainRef.current.input);
     else mediaSrcRef.current.connect(actx.destination);
-    audioChainRef.current.setSettings(edRef.current.audioFx, normGainDb);
+    audioChainRef.current.setSettings(fx, normGainDb);
     if (actx.state === 'suspended') actx.resume().catch(() => {});
     return { ctx: actx, chain: audioChainRef.current };
   }
   function setAudioFx(p: Partial<AudioFxSettings>) {
-    const audioFx = { ...ed.audioFx, ...p };
-    patchQuiet({ audioFx });
-    edRef.current = { ...edRef.current, audioFx };
+    // Draft only — preview updates live, export uses applied settings.
+    const next = { ...audioDraftRef.current, ...p };
+    audioDraftRef.current = next;
+    setAudioDraft(next);
     if (source) ensureAudioGraph();
+  }
+  function setAb(mode: 'original' | 'processed') {
+    abModeRef.current = mode;
+    setAbMode(mode);
+    if (source) ensureAudioGraph(true);
+  }
+  function applyDenoise() {
+    const applied = { ...audioDraft, enabled: true, normalize: true,
+      humNotch: (audioDraft.humNotch === 50 || audioDraft.humNotch === 60 ? audioDraft.humNotch : 60) as 50 | 60 };
+    commit({ ...ed, audioFx: applied });
+    setAudioDraft(applied);
+    audioDraftRef.current = applied;
+    const levelLabel = applied.denoiseLevel === 'light' ? t('denoiseLight')
+      : applied.denoiseLevel === 'strong' ? t('denoiseStrong') : t('denoiseStandard');
+    setNotice(t('denoiseApplied', { level: levelLabel }));
+  }
+  function disableDenoise() {
+    const applied = { ...ed.audioFx, enabled: false };
+    commit({ ...ed, audioFx: applied });
+    setAudioDraft(applied);
+    audioDraftRef.current = applied;
   }
   async function measureLoudness() {
     if (!fileRef.current) { setNotice(t('audioNeedImport')); return; }
     const { samples } = await decodeAudio(fileRef.current);
     const db = measureRmsDb(samples);
-    const gain = normalizationGainDb(samples, ed.audioFx.targetLoudnessDb);
+    const gain = normalizationGainDb(samples, audioDraft.targetLoudnessDb);
     setNormGainDb(gain);
     setNotice(t('audioMeasured', { db: db.toFixed(1), gain: gain.toFixed(1) }));
-    if (audioChainRef.current) audioChainRef.current.setSettings(ed.audioFx, gain);
+    if (audioChainRef.current) audioChainRef.current.setSettings(previewFx(), gain);
   }
 
   /* ---- templates & stickers ---- */
@@ -1496,7 +1738,8 @@ export default function App() {
     setBatchItems(items => items.map(i => (i.id === id ? { ...i, ...transitionItem(i, ev), ...extra } : i)));
   }
   async function addBatchFiles(files: FileList | File[]) {
-    const vids = Array.from(files).filter(f => f.type.startsWith('video') || /\.(mp4|mov|webm|mkv|m4v)$/i.test(f.name));
+    const { videos: vids, rejected } = classifyDrop(Array.from(files as ArrayLike<File>));
+    if (rejected.length) setBatchNotice(t('dropNotVideo', { names: rejected.map(f => f.name).join(', ') }));
     for (const file of vids) {
       const base = newBatchItem(file.name);
       const item: BatchRuntime = { ...base, file, url: '', thumb: '', w: 0, h: 0, recipe: null, kept: [], cues: [], outputUrl: '', srtUrl: '' };
@@ -1699,9 +1942,15 @@ export default function App() {
       {langSwitcher}
       <button onClick={() => setView('settings')}>{t('settings')}</button></div>
     {updateBanner}
+    {updatePopup}
+    {dragOver && <div className="drop-overlay">{t('dropOverlay')}</div>}
     <div className="home">
       <div className="hero"><h1>{t('heroTitle')}</h1>
         <p>{t('heroBody')}</p></div>
+      <div className={`dropzone ${dragOver ? 'drag-over' : ''}`}
+        onClick={() => document.getElementById('import-video')?.click()}>
+        {t('dropHint')}
+      </div>
       <input id="import-video" type="file" accept="video/*" hidden onChange={e => e.target.files?.[0] && importVideo(e.target.files[0])} />
       <div className="grid">{homeCards.map(([ic, t, d, fn]) => (
         <button key={t} className="card" onClick={fn}><span className="ic">{ic}</span><h3>{t}</h3><p>{d}</p></button>))}</div>
@@ -1717,6 +1966,8 @@ export default function App() {
   if (view === 'settings') return (<div>
     <div className="topbar"><button onClick={() => setView('home')}>{t('backHome')}</button><span className="logo">{t('appName')}</span><span className="muted">{t('settings')}</span><span style={{ flex: 1 }} />{langSwitcher}</div>
     {updateBanner}
+    {updatePopup}
+    {dragOver && <div className="drop-overlay">{t('dropOverlay')}</div>}
     <div className="home">
       <h3>{t('language')}</h3>
       <div className="row">{langSwitcher}
@@ -1731,6 +1982,7 @@ export default function App() {
       </div>
       <h3>{t('updateTitle')}</h3>
       <p className="muted">{t('updateBody')}</p>
+      <p className="muted">{t('updateSource', { repo: UPDATE_SOURCE_LABEL })}</p>
       {!desktop ? <p className="muted">{t('updateDesktopOnly')}</p> : <div>
         <div className="row">
           <span className="muted">{t('updateCurrent', { version: appInfo?.version || updateResult?.currentVersion || '—' })}</span>
@@ -1748,7 +2000,7 @@ export default function App() {
             setAutoUpdate(e.target.checked); saveAutoUpdateCheck(e.target.checked);
           }} />
           {t('updateAutoLabel')}</label>
-        {updateMsg && <p className="muted">{updateMsg}</p>}
+        {updateMsg && <p className="muted">{t('updateLastCheck', { msg: updateMsg })}</p>}
       </div>}
       <h3>{t('modelMgrTitle')}</h3>
       <p className="muted">{t('modelMgrBody')}</p>
@@ -1891,6 +2143,8 @@ export default function App() {
         <button onClick={() => setView('settings')}>{t('settings')}</button>
       </div>
       {updateBanner}
+    {updatePopup}
+    {dragOver && <div className="drop-overlay">{t('dropOverlay')}</div>}
       <div className="batch-layout">
         <div className="batch-main">
           <p className="muted batch-note">{t('batchHonestNote')}</p>
@@ -2093,6 +2347,8 @@ export default function App() {
       <button className="primary" onClick={() => setRightTab('Export')}>{t('exportBtn')}</button>
     </div>
     {updateBanner}
+    {updatePopup}
+    {dragOver && <div className="drop-overlay">{t('dropOverlay')}</div>}
     <div className="editor">
       <div className="work">
         <div className="panel">
@@ -2195,7 +2451,9 @@ export default function App() {
                 <button onClick={() => setSounds(sounds.map(x => x.id === s.id ? { ...x, favorite: !x.favorite } : x))}>⭐</button>
                 <button onClick={() => setSounds(sounds.filter(x => x.id !== s.id))}>{t('delete')}</button></div></div>)}
             <h4>{t('placedSounds')}</h4>
-            {ed.placements.map(p => <div key={p.id} className="list-item"><b>{p.name}</b> <small>{t('atTime', { time: fmt(p.start) })}</small>
+            {ed.placements.map(p => <div key={p.id} className="list-item"
+              style={selPlacement === p.id ? { outline: '2px solid #ffd166' } : undefined}
+              onClick={() => { setSelPlacement(p.id); seek(p.start); }}><b>{p.name}</b> <small>{t('atTime', { time: fmt(p.start) })}</small>
               <div className="row"><label>{t('volume')}<input type="range" min={0} max={1} step={0.05} value={p.volume}
                 onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, volume: +e.target.value } : x) })} /></label>
                 <label>{t('fadeIn')}<input type="number" step={0.1} min={0} value={p.fadeIn} style={{ width: 64 }}
@@ -2211,7 +2469,9 @@ export default function App() {
                   <input type="checkbox" checked={!!p.duck}
                     onChange={e => patch({ placements: ed.placements.map(x => x.id === p.id ? { ...x, duck: e.target.checked } : x) })} />
                   {t('bgmDuck')}</label>
-                <button onClick={() => patch({ placements: ed.placements.filter(x => x.id !== p.id) })}>{t('remove')}</button></div></div>)}
+                <button onClick={e => { e.stopPropagation(); setSelPlacement(p.id);
+                  patch({ placements: removePlacement(ed.placements, p.id) }); setSelPlacement(null);
+                  setNotice(t('soundDeleted')); }}>{t('remove')}</button></div></div>)}
           </div>}
           {leftTab === 'Transitions' && <div>
             <h3>{t('transitionLibrary')}</h3>
@@ -2368,6 +2628,17 @@ export default function App() {
                   onChange={e => patchQuiet({ background: { ...ed.background, spill: +e.target.value } })} /></label>
             </>}
             {ed.background.mode !== 'none' && <>
+              <h4>{t('bgEdgeTitle')}</h4>
+              <label>{t('bgMaskFeather')} ({Math.round(ed.background.maskFeather * 100)}%)
+                <input type="range" min={0} max={1} step={0.05} value={ed.background.maskFeather}
+                  onChange={e => patchQuiet({ background: { ...ed.background, maskFeather: +e.target.value } })} /></label>
+              <label>{t('bgEdgeAdjust')} ({ed.background.edgeAdjust > 0 ? '+' : ''}{Math.round(ed.background.edgeAdjust * 100)}%)
+                <input type="range" min={-1} max={1} step={0.05} value={ed.background.edgeAdjust}
+                  onChange={e => patchQuiet({ background: { ...ed.background, edgeAdjust: +e.target.value } })} /></label>
+              <label>{t('bgHairProtect')} ({Math.round(ed.background.hairProtect * 100)}%)
+                <input type="range" min={0} max={1} step={0.05} value={ed.background.hairProtect}
+                  onChange={e => patchQuiet({ background: { ...ed.background, hairProtect: +e.target.value } })} /></label>
+              <p className="muted">{t('bgEdgeNote')}</p>
               <label>{t('bgReplacement')}
                 <select value={ed.background.replacement}
                   onChange={e => patchQuiet({ background: { ...ed.background, replacement: e.target.value as BackgroundSettings['replacement'] } })}>
@@ -2615,8 +2886,9 @@ export default function App() {
             <button onClick={() => seek(0)}>⏮</button>
             <button className="primary" onClick={togglePlay} disabled={!source}>{playing ? t('pauseBtn') : t('playBtn')}</button>
             <span>{fmt(playhead)} / {fmt(total)}</span>
-            <input type="range" min={0} max={Math.max(0.1, total)} step={0.05} value={playhead} style={{ width: 220 }}
-              onChange={e => seek(+e.target.value)} />
+            <input type="range" className="scrub-slider" min={0} max={Math.max(0.1, total)} step={0.05} value={playhead} style={{ width: 220 }}
+              onChange={e => scrubSeek(+e.target.value)}
+              onPointerUp={e => scrubSeek(+(e.target as HTMLInputElement).value, true)} />
             <label>{t('volume')}<input type="range" min={0} max={1} step={0.05} value={volume}
               onChange={e => { setVolume(+e.target.value); if (videoRef.current) { videoRef.current.muted = false; videoRef.current.volume = +e.target.value; } }} /></label>
             {playProblem && desktop?.transcodePreview &&
@@ -2633,15 +2905,14 @@ export default function App() {
           <div className="tabs">{([['Quick', t('tabQuick')], ['Silence', t('tabSilence')], ['Effects', t('tabEffects')], ['Audio', t('tabAudio')], ['Keyframes', t('tabKeyframes')], ['Clip', t('tabClip')], ['Export', t('tabExport')]] as [string, string][]).map(([id, label]) =>
             <button key={id} className={rightTab === id ? 'on' : ''} onClick={() => setRightTab(id)}>{label}</button>)}</div>
           {rightTab === 'Quick' && <div>
-            <h3>{t('viralTitle')}</h3>
-            <p className="muted">{t('viralBody')}</p>
+            <h4>{t('cutFx')}</h4>
             <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <input type="checkbox" checked={cutFxOn} onChange={e => setCutFxOn(e.target.checked)} />
-              {t('viralCutFx')}</label>
+              <input type="checkbox" checked={quickDraft.cutFx}
+                onChange={e => setQuickDraft(d => ({ ...d, cutFx: e.target.checked }))} />
+              {t('cutFx')}</label>
             <div className="row">
-              <button className="qikou-primary" onClick={applyViralRecipe} disabled={!source}>{t('viralApply')}</button>
-              <button onClick={() => { commit(applyCutFx()); setNotice(t('viralCutFxDone', { n: Math.max(0, ed.clips.length - 1) })); }}
-                disabled={ed.clips.length < 2}>{t('viralCutFxApply')}</button>
+              <button onClick={() => { commit(applyCutFx()); setNotice(t('cutFxDone', { n: Math.max(0, ed.clips.length - 1) })); }}
+                disabled={ed.clips.length < 2}>{t('cutFxApply')}</button>
             </div>
             <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
               <input type="checkbox" checked={ed.cardFrame}
@@ -2675,30 +2946,36 @@ export default function App() {
             <p className="muted">{t('quickBody')}</p>
             <h4>{t('quickStep1')}</h4>
             <div className="row">{(['gentle', 'standard', 'strong'] as const).map(k =>
-              <button key={k} className={ed.qikou.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
+              <button key={k} className={qikouDraft.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
                 onClick={() => setQikou(QIKOU_PRESETS[k])}>{t(k === 'gentle' ? 'qikouPresetGentle' : k === 'standard' ? 'qikouPresetStandard' : 'qikouPresetStrong')}</button>)}</div>
-            <div className="row"><button className="primary" onClick={analyzeQikouRun}>{t('analyzeSilences')}</button>
-              <button onClick={applyQikou} disabled={!qikouAnalysis?.silence.length}>{t('qikouApply')}</button></div>
-            {qikouAnalysis && <p className="muted">{t('qikouSummary', { n: qikouAnalysis.silence.length,
-              sec: qikouAnalysis.savedSec.toFixed(1), dur: fmt(qikouAnalysis.keptSec), orig: fmt(qikouAnalysis.durationSec) })}</p>}
+            {qikouPreviewBox}
+            <div className="row"><button onClick={analyzeQikouRun}>{t('analyzeSilences')}</button>
+              <button className="primary" onClick={applyQikou} disabled={!source}>{t('qikouApply')}</button>
+              {qikouApplied && <button onClick={() => { undo(); setQikouApplied(false); }}>{t('undo')}</button>}</div>
             {qikouAnalysis && qikouAnalysis.silence.length <= 2 && <p className="muted">{t('qikouFewHint')}</p>}
-            {qikouAnalysis?.overcut && <p className="muted">{t('qikouOvercut')}</p>}
             <h4>{t('quickStep2')}</h4>
             <div className="row">{([[t('tplBoldYellow'), '#ffe600', 36], [t('tplCleanWhite'), '#ffffff', 28], [t('tplNeonPink'), '#ff7ac0', 34]] as [string, string, number][]).map(([n, c, sz]) =>
-              <button key={n} onClick={() => { patch({ subColor: c, subSize: sz }); setLeftTab('Subtitles'); }}>{n}</button>)}</div>
+              <button key={n} className={quickDraft.subColor === c && quickDraft.subSize === sz ? 'primary' : ''}
+                onClick={() => setQuickDraft(d => ({ ...d, subColor: c, subSize: sz }))}>{n}</button>)}</div>
             <p className="muted">{t('quickAsrNote')}</p>
             <button onClick={() => setLeftTab('ASR')}>{t('openAsrTab')}</button>
             <h4>{t('quickStep3')}</h4>
             <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <input type="checkbox" checked={dynZoom.enabled}
-                onChange={e => { setDynZoom({ ...dynZoom, enabled: e.target.checked });
-                  if (!e.target.checked) patch({ keyframes: ed.keyframes.filter(k => k.source !== 'dynzoom') });
-                  else { dynZoomAutoRef.current = ''; } }} />
+              <input type="checkbox" checked={quickDraft.dynZoomEnabled}
+                onChange={e => setQuickDraft(d => ({ ...d, dynZoomEnabled: e.target.checked }))} />
               {t('dynZoomOn')}</label>
-            <label>{t('dynZoomIntensity')} {dynZoom.intensity.toFixed(1)}×
-              <input type="range" min={0.5} max={1.5} step={0.1} value={dynZoom.intensity}
-                onChange={e => setDynZoom({ ...dynZoom, intensity: +e.target.value })} /></label>
-            <button onClick={() => applyDynZoom()} disabled={!dynZoom.enabled}>{t('dynZoomApply')}</button>
+            <label>{t('dynZoomIntensity')} {quickDraft.dynZoomIntensity.toFixed(1)}×
+              <input type="range" min={0.5} max={1.5} step={0.1} value={quickDraft.dynZoomIntensity}
+                onChange={e => setQuickDraft(d => ({ ...d, dynZoomIntensity: +e.target.value }))} /></label>
+            <div className="draft-box">
+              {quickDirty
+                ? <p className="draft-dirty">{t('draftDirty')}</p>
+                : quickApplied ? <p className="draft-applied">{t('quickApplied')}</p> : null}
+              <div className="row">
+                <button className="qikou-primary" onClick={applyQuick} disabled={!source}>{t('quickApply')}</button>
+                {quickApplied && <button onClick={() => { undo(); setQuickApplied(null); }}>{t('undo')}</button>}
+              </div>
+            </div>
             <h4>{t('quickStep4')}</h4>
             <button className="primary" onClick={() => setRightTab('Export')}>{t('goExport')}</button>
           </div>}
@@ -2730,16 +3007,16 @@ export default function App() {
                 <p className="muted" style={{ margin: '4px 0 0' }}>{t('qikouSubtitle')}</p></div>
               </div>
               {([
-                { label: t('qikouMinPause'), hint: t('qikouMinPauseHint'), value: ed.qikou.minPauseSec,
-                  display: t('qikouSeconds', { v: ed.qikou.minPauseSec.toFixed(2) }),
+                { label: t('qikouMinPause'), hint: t('qikouMinPauseHint'), value: qikouDraft.minPauseSec,
+                  display: t('qikouSeconds', { v: qikouDraft.minPauseSec.toFixed(2) }),
                   min: 0.2, max: 2.5, step: 0.05, def: 0.8,
                   set: (v: number) => setQikou({ minPauseSec: v }) },
-                { label: t('qikouPadding'), hint: t('qikouPaddingHint'), value: ed.qikou.breathingPaddingSec,
-                  display: t('qikouSeconds', { v: ed.qikou.breathingPaddingSec.toFixed(2) }),
+                { label: t('qikouPadding'), hint: t('qikouPaddingHint'), value: qikouDraft.breathingPaddingSec,
+                  display: t('qikouSeconds', { v: qikouDraft.breathingPaddingSec.toFixed(2) }),
                   min: 0, max: 0.6, step: 0.01, def: 0.15,
                   set: (v: number) => setQikou({ breathingPaddingSec: v }) },
-                { label: t('qikouSensitivity'), hint: t('qikouSensitivityHint'), value: ed.qikou.noiseSensitivity,
-                  display: `${ed.qikou.noiseSensitivity}%`,
+                { label: t('qikouSensitivity'), hint: t('qikouSensitivityHint'), value: qikouDraft.noiseSensitivity,
+                  display: `${qikouDraft.noiseSensitivity}%`,
                   min: 0, max: 100, step: 1, def: 65,
                   set: (v: number) => setQikou({ noiseSensitivity: v }) },
               ]).map(row => (
@@ -2749,55 +3026,57 @@ export default function App() {
                     <button aria-label="-" onClick={() => row.set(Math.max(row.min, +(row.value - row.step).toFixed(3)))}>−</button>
                     <input type="range" min={row.min} max={row.max} step={row.step} value={row.value}
                       onChange={e => row.set(+e.target.value)} />
+                    <input type="number" min={row.min} max={row.max} step={row.step} value={row.value}
+                      style={{ width: 72 }} aria-label={row.label}
+                      onChange={e => { const v = +e.target.value; if (Number.isFinite(v)) row.set(Math.max(row.min, Math.min(row.max, v))); }} />
                     <button aria-label="+" onClick={() => row.set(Math.min(row.max, +(row.value + row.step).toFixed(3)))}>+</button>
                     <button title={t('qikouReset')} onClick={() => row.set(row.def)}>↺</button>
                   </div>
                   <p className="muted qikou-hint">{row.hint}</p>
                 </div>))}
               <div className="row">{(['gentle', 'standard', 'strong'] as const).map(k =>
-                <button key={k} className={ed.qikou.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
+                <button key={k} className={qikouDraft.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
                   onClick={() => setQikou(QIKOU_PRESETS[k])}>{t(k === 'gentle' ? 'qikouPresetGentle' : k === 'standard' ? 'qikouPresetStandard' : 'qikouPresetStrong')}</button>)}</div>
               <label className="row" style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
-                <input type="checkbox" checked={ed.qikou.syncSubtitleGaps} style={{ marginTop: 3 }}
+                <input type="checkbox" checked={qikouDraft.syncSubtitleGaps} style={{ marginTop: 3 }}
                   onChange={e => setQikou({ syncSubtitleGaps: e.target.checked })} />
                 <span>{t('qikouSyncSubs')}<br /><small className="muted">{t('qikouSyncSubsHint')}</small></span>
               </label>
-              <details className="qikou-davinci" open={ed.qikou.davinciEnabled}
+              <details className="qikou-davinci" open={qikouDraft.davinciEnabled}
                 onToggle={e => setQikou({ davinciEnabled: (e.target as HTMLDetailsElement).open })}>
                 <summary>{t('qikouDavinci')}</summary>
                 <p className="muted">{t('qikouDavinciHint')}</p>
                 <div className="row">
                   <label>{t('qikouThresholdDb')}
                     <input type="number" step={1} min={-70} max={-10} style={{ width: 84 }}
-                      value={ed.qikou.thresholdDbOverride ?? ''} placeholder="—"
+                      value={qikouDraft.thresholdDbOverride ?? ''} placeholder="—"
                       onChange={e => setQikou({ thresholdDbOverride: e.target.value === '' ? null : +e.target.value })} /></label>
                   <label>{t('qikouPreFrames')}
                     <input type="number" step={1} min={0} max={120} style={{ width: 84 }}
-                      value={ed.qikou.preRollFrames ?? ''} placeholder="—"
+                      value={qikouDraft.preRollFrames ?? ''} placeholder="—"
                       onChange={e => setQikou({ preRollFrames: e.target.value === '' ? null : +e.target.value })} /></label>
                   <label>{t('qikouPostFrames')}
                     <input type="number" step={1} min={0} max={120} style={{ width: 84 }}
-                      value={ed.qikou.postRollFrames ?? ''} placeholder="—"
+                      value={qikouDraft.postRollFrames ?? ''} placeholder="—"
                       onChange={e => setQikou({ postRollFrames: e.target.value === '' ? null : +e.target.value })} /></label>
                   <label>{t('qikouMinClipFrames')}
                     <input type="number" step={1} min={0} max={300} style={{ width: 84 }}
-                      value={ed.qikou.minClipFrames ?? ''} placeholder="—"
+                      value={qikouDraft.minClipFrames ?? ''} placeholder="—"
                       onChange={e => setQikou({ minClipFrames: e.target.value === '' ? null : +e.target.value })} /></label>
                   <label>{t('qikouFps')}
                     <input type="number" step={1} min={12} max={120} style={{ width: 84 }}
-                      value={ed.qikou.fps}
+                      value={qikouDraft.fps}
                       onChange={e => setQikou({ fps: +e.target.value || 30 })} /></label>
                 </div>
               </details>
-              {qikouAnalysis && <p className="muted">{t('qikouSummary', { n: qikouAnalysis.silence.length,
-                sec: qikouAnalysis.savedSec.toFixed(1), dur: fmt(qikouAnalysis.keptSec), orig: fmt(qikouAnalysis.durationSec) })}</p>}
+              {qikouPreviewBox}
               {qikouAnalysis && qikouAnalysis.silence.length <= 2 && <p className="muted">{t('qikouFewHint')}</p>}
-              {qikouAnalysis?.overcut && <p className="muted">{t('qikouOvercut')}</p>}
               <div className="qikou-footer">
                 <button onClick={() => setQikouOpen(false)}>{t('qikouClose')}</button>
                 <span style={{ flex: 1 }} />
+                {qikouApplied && <button onClick={() => { undo(); setQikouApplied(false); }}>{t('undo')}</button>}
                 <button onClick={analyzeQikouRun}>{t('qikouReanalyze')}</button>
-                <button className="qikou-primary" onClick={applyQikou} disabled={!qikouAnalysis?.silence.length}>{t('qikouApply')}</button>
+                <button className="qikou-primary" onClick={applyQikou} disabled={!source}>{t('qikouApply')}</button>
               </div>
             </div>}
             <h3>{t('silenceTitle')}</h3>
@@ -2868,49 +3147,69 @@ export default function App() {
                   onChange={e => patchQuiet({ beauty: { ...ed.beauty, [key]: +e.target.value } })} /></label>))}
           </div>}
           {rightTab === 'Audio' && <div>
-            <h3>{t('audioTitle')}</h3>
+            <h3>{t('denoiseTitle')}</h3>
+            <p className="muted">{t('denoiseNote')}</p>
+            <div className="row">{(['light', 'standard', 'strong'] as const).map(lv =>
+              <button key={lv} className={audioDraft.denoiseLevel === lv ? 'primary' : ''}
+                onClick={() => setAudioFx({ denoiseLevel: lv,
+                  denoiseStrength: lv === 'light' ? 30 : lv === 'strong' ? 90 : 60 })}>
+                {t(lv === 'light' ? 'denoiseLight' : lv === 'strong' ? 'denoiseStrong' : 'denoiseStandard')}</button>)}</div>
+            <label>{t('denoiseStrength')} ({audioDraft.denoiseStrength}%)
+              <input type="range" min={0} max={100} step={1} value={audioDraft.denoiseStrength}
+                onChange={e => setAudioFx({ denoiseStrength: +e.target.value })} /></label>
+            <div className="row">
+              <button className={abMode === 'original' ? 'primary' : ''} onClick={() => setAb('original')}>{t('denoiseABOriginal')}</button>
+              <button className={abMode === 'processed' ? 'primary' : ''} onClick={() => setAb('processed')}>{t('denoiseABProcessed')}</button>
+            </div>
+            <div className="draft-box">
+              {audioDirty
+                ? <p className="draft-dirty">{t('draftDirty')}</p>
+                : ed.audioFx.enabled ? <p className="draft-applied">{t('denoiseAppliedState')}</p> : null}
+              <div className="row">
+                <button className="qikou-primary" onClick={applyDenoise} disabled={!source}>{t('denoiseApply')}</button>
+                {ed.audioFx.enabled && <button onClick={disableDenoise}>{t('denoiseOff')}</button>}
+                {ed.audioFx.enabled && !audioDirty && <button onClick={() => { undo(); }}>{t('undo')}</button>}
+              </div>
+            </div>
+            <h4>{t('audioTitle')}</h4>
             <p className="muted">{t('audioNote')}</p>
             <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <input type="checkbox" checked={ed.audioFx.enabled}
-                onChange={e => { if (e.target.checked && !source) { setNotice(t('audioNeedImport')); return; } setAudioFx({ enabled: e.target.checked }); }} />
-              {t('audioAB')}</label>
-            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <input type="checkbox" checked={ed.audioFx.highPass}
+              <input type="checkbox" checked={audioDraft.highPass}
                 onChange={e => setAudioFx({ highPass: e.target.checked })} />
               {t('audioHighPass')}</label>
             <label>{t('audioHum')}
-              <select value={ed.audioFx.humNotch} onChange={e => setAudioFx({ humNotch: +e.target.value as 0 | 50 | 60 })}>
+              <select value={audioDraft.humNotch} onChange={e => setAudioFx({ humNotch: +e.target.value as 0 | 50 | 60 })}>
                 <option value={0}>{t('audioHumOff')}</option>
                 <option value={50}>50 Hz</option>
                 <option value={60}>60 Hz</option>
               </select></label>
-            <label>{t('audioNoiseReduction')} ({Math.round(ed.audioFx.noiseReduction * 100)}%)
-              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.noiseReduction}
+            <label>{t('audioNoiseReduction')} ({Math.round(audioDraft.noiseReduction * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={audioDraft.noiseReduction}
                 onChange={e => setAudioFx({ noiseReduction: +e.target.value })} /></label>
             <label>{t('audioVoicePreset')}
-              <select value={ed.audioFx.voicePreset}
+              <select value={audioDraft.voicePreset}
                 onChange={e => setAudioFx({ voicePreset: e.target.value as AudioFxSettings['voicePreset'] })}>
                 <option value="none">{t('vpNone')}</option>
                 <option value="clear">{t('vpClear')}</option>
                 <option value="warm">{t('vpWarm')}</option>
                 <option value="broadcast">{t('vpBroadcast')}</option>
               </select></label>
-            <label>{t('audioCompressor')} ({Math.round(ed.audioFx.compressor * 100)}%)
-              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.compressor}
+            <label>{t('audioCompressor')} ({Math.round(audioDraft.compressor * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={audioDraft.compressor}
                 onChange={e => setAudioFx({ compressor: +e.target.value })} /></label>
-            <label>{t('audioDeEsser')} ({Math.round(ed.audioFx.deEsser * 100)}%)
-              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.deEsser}
+            <label>{t('audioDeEsser')} ({Math.round(audioDraft.deEsser * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={audioDraft.deEsser}
                 onChange={e => setAudioFx({ deEsser: +e.target.value })} /></label>
             <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
-              <input type="checkbox" checked={ed.audioFx.normalize}
+              <input type="checkbox" checked={audioDraft.normalize}
                 onChange={e => setAudioFx({ normalize: e.target.checked })} />
               {t('audioNormalize')}</label>
-            <label>{t('audioTarget')} ({ed.audioFx.targetLoudnessDb} dB)
-              <input type="range" min={-24} max={-8} step={1} value={ed.audioFx.targetLoudnessDb}
+            <label>{t('audioTarget')} ({audioDraft.targetLoudnessDb} dB)
+              <input type="range" min={-24} max={-8} step={1} value={audioDraft.targetLoudnessDb}
                 onChange={e => setAudioFx({ targetLoudnessDb: +e.target.value })} /></label>
             <button onClick={measureLoudness}>{t('audioMeasure')}</button>
-            <label>{t('audioDucking')} ({Math.round(ed.audioFx.bgmDucking * 100)}%)
-              <input type="range" min={0} max={1} step={0.05} value={ed.audioFx.bgmDucking}
+            <label>{t('audioDucking')} ({Math.round(audioDraft.bgmDucking * 100)}%)
+              <input type="range" min={0} max={1} step={0.05} value={audioDraft.bgmDucking}
                 onChange={e => setAudioFx({ bgmDucking: +e.target.value })} /></label>
             <p className="muted">{t('audioDuckingNote')}</p>
           </div>}
@@ -2950,17 +3249,36 @@ export default function App() {
             </div>
           </div>}
           {rightTab === 'Export' && <div>
-            <h3>{t('exportTitle')}</h3>
+            <h3>{t('exportMp4Title')}</h3>
+            <p className="muted">{t('exportMp4Body')}</p>
+            <label>{t('exportAspect')}
+              <span className="row">{(['9:16', '16:9', '1:1'] as Aspect[]).map(a =>
+                <button key={a} className={ed.aspect === a ? 'primary' : ''} onClick={() => patch({ aspect: a })}>{a}</button>)}</span>
+            </label>
+            <label>{t('exportResolution')}
+              <span className="row">{(['720p', '1080p', '1440p'] as ExportResolution[]).map(r =>
+                <button key={r} className={exportRes === r ? 'primary' : ''} onClick={() => setExportRes(r)}>
+                  {r} ({EXPORT_SIZES[ed.aspect][r][0]}×{EXPORT_SIZES[ed.aspect][r][1]})</button>)}</span>
+            </label>
+            {desktopBridge()?.ffmpegExportJob
+              ? <div className="row">
+                  <button className="qikou-primary" onClick={exportMp4} disabled={mp4Busy || !source}>
+                    {mp4Busy ? t('exportMp4Busy', { pct: mp4Pct }) : t('exportMp4Btn')}</button>
+                </div>
+              : <p className="muted">{t('exportDesktopOnly')}</p>}
+            {mp4Busy && <progress value={mp4Pct} max={100} />}
+            {mp4Path && <div className="list-item">
+              <p className="muted" style={{ wordBreak: 'break-all' }}>{t('exportMp4Done', { path: mp4Path })}</p>
+              <button className="primary" onClick={() => desktopBridge()?.showInFolder?.(mp4Path)}>{t('exportOpenFolder')}</button>
+            </div>}
+            <h4>{t('exportWebmTitle')}</h4>
             <p className="muted">{t('exportBody', { aspect: ed.aspect })}</p>
+            <p className="muted">{t('exportWebmDiff')}</p>
             <div className="row"><button className="primary" onClick={exportWebM} disabled={exporting || !source}>{t('exportWebm')}</button>
               {exporting && <button onClick={() => { cancelExportRef.current = true; }}>{t('cancel')}</button>}</div>
             {exporting && <progress value={exportPct} max={100} />}
             {exportUrl && <div className="list-item"><video src={exportUrl} controls style={{ width: '100%' }} />
               <a href={exportUrl} download={`${projectName}.webm`}><button className="primary">{t('downloadWebm')}</button></a></div>}
-            <h4>{t('desktopMp4Title')}</h4>
-            <p className="muted">{t('desktopMp4Body')}</p>
-            {ffmpegCmd && <><textarea readOnly rows={5} style={{ width: '100%' }} value={ffmpegCmd} />
-              <button onClick={() => navigator.clipboard?.writeText(ffmpegCmd)}>{t('copyFfmpeg')}</button></>}
           </div>}
         </div>
       </div>
@@ -2970,11 +3288,27 @@ export default function App() {
           <b>{t('timeline')}</b><span className="badge">{t('clipsCount', { n: ed.clips.length })}</span><span className="badge">{fmt(total)}</span>
           <button onClick={splitAtPlayhead}>{t('splitAtPlayhead')}</button>
           <button onClick={() => sel && deleteClip(sel.id)} disabled={!sel}>{t('deleteSelected')}</button>
+          <button onClick={deleteSelectedPlacement} disabled={!selPlacement}>{t('soundDeleteSelected')}</button>
+          {selPlacement && <span className="badge">{t('soundSelected', { name: ed.placements.find(x => x.id === selPlacement)?.name || '' })}</span>}
           <label style={{ flexDirection: 'row', alignItems: 'center' }}>{t('zoomLabel')}<input type="range" min={8} max={140} value={pxPerSec} onChange={e => setPxPerSec(+e.target.value)} /></label>
           <span className="muted">{t('timelineHint')}</span>
         </div>
+        <div className="scrub-ruler" style={{ width: Math.max(600, total * pxPerSec) }}
+          onPointerDown={e => { const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+            (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+            setScrubbing(true); scrubSeek((e.clientX - r.left) / pxPerSec); }}
+          onPointerMove={e => { if (!scrubbing) return;
+            const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+            scrubSeek((e.clientX - r.left) / pxPerSec); }}
+          onPointerUp={e => { const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+            scrubSeek((e.clientX - r.left) / pxPerSec, true); setScrubbing(false); }}>
+          <div className="scrub-handle" style={{ left: playhead * pxPerSec }} title={fmt(playhead)}>
+            {scrubbing && <span className="scrub-bubble">{fmt(playhead)}</span>}
+          </div>
+          <div className="playhead" style={{ left: playhead * pxPerSec }} />
+        </div>
         <div className="track" style={{ width: Math.max(600, total * pxPerSec) }}
-          onClick={e => { const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect(); seek((e.clientX - r.left) / pxPerSec); }}>
+          onClick={e => { const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect(); scrubSeek((e.clientX - r.left) / pxPerSec, true); }}>
           {ed.clips.map((c, i) => {
             const slice = source && peaks.length ? peaks.slice(Math.floor(c.in / source.duration * peaks.length), Math.ceil(c.out / source.duration * peaks.length)) : [];
             const bars = slice.filter((_, j) => j % Math.max(1, Math.floor(slice.length / 60)) === 0);
@@ -2985,14 +3319,24 @@ export default function App() {
               <span style={{ position: 'relative' }}>{i + 1}. {fmt(c.in)}–{fmt(c.out)}{c.transition !== 'None' ? ` · ${transitionLabel(t, c.transition)}` : ''}</span>
             </div>;
           })}
+          {(qikouAnalysis?.silence || []).map((seg, i) => {
+            const a = sourceToTimeline(seg.start); const b = sourceToTimeline(Math.max(seg.start, seg.end - 0.001));
+            if (a === null) return null;
+            const end = b === null ? a + 0.2 : Math.max(a + 0.05, b);
+            return <div key={`qikou-${i}`} className="qikou-mark"
+              style={{ left: a * pxPerSec, width: Math.max(3, (end - a) * pxPerSec) }}
+              title={`${fmt(seg.start)}–${fmt(seg.end)}`} />;
+          })}
           <div className="playhead" style={{ left: playhead * pxPerSec }} />
         </div>
-        <div className="track" style={{ height: 34, width: Math.max(600, total * pxPerSec) }}>
+        <div className="track" style={{ height: 34, width: Math.max(600, total * pxPerSec) }}
+          onClick={e => { const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect(); scrubSeek((e.clientX - r.left) / pxPerSec, true); }}>
           {ed.cues.map(c => { const tt = ed.cuesTimeline ? c.start : sourceToTimeline(c.start); if (tt === null) return null;
             return <div key={c.id} className="clip" style={{ left: tt * pxPerSec, width: Math.max(20, (c.end - c.start) * pxPerSec), height: 22, top: 5, background: c.lowConfidence ? '#5a3a12' : '#14402a', borderColor: c.lowConfidence ? '#c98a2a' : '#2a8a5a' }}
             onClick={() => seek(tt)}>💬 {c.text.slice(0, 24)}</div>; })}
-          {ed.placements.map(p => <div key={p.id} className="clip" style={{ left: p.start * pxPerSec, width: 70, height: 22, top: 5, background: '#5a3a12', borderColor: '#c98a2a' }}
-            onClick={() => seek(p.start)}>🔊 {p.name.slice(0, 14)}</div>)}
+          {ed.placements.map(p => <div key={p.id} className={`clip ${selPlacement === p.id ? 'sel' : ''}`}
+            style={{ left: p.start * pxPerSec, width: 70, height: 22, top: 5, background: selPlacement === p.id ? '#7a4a12' : '#5a3a12', borderColor: selPlacement === p.id ? '#ffd166' : '#c98a2a' }}
+            onClick={e => { e.stopPropagation(); setSelPlacement(p.id); seek(p.start); }}>🔊 {p.name.slice(0, 14)}</div>)}
           <div className="playhead" style={{ left: playhead * pxPerSec }} />
         </div>
         {ed.broll.length > 0 && <div className="track" style={{ height: 30, width: Math.max(600, total * pxPerSec) }}>

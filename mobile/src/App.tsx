@@ -24,6 +24,10 @@ import {
   loadUiLang, saveUiLang, tFor, pickLabel, localizeError, type UiLang,
 } from './lib/i18n';
 import { titleCategoryLabel } from './lib/titles';
+import {
+  buildDenoiseChain, classifyDrop, defaultDenoise, isDirty, isVideoFile,
+  type DenoiseChain, type DenoiseSettings,
+} from './lib/denoise';
 
 type Tab = 'cut' | 'subtitle' | 'title' | 'bgm' | 'export';
 
@@ -70,6 +74,17 @@ export default function App() {
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [result, setResult] = useState<{ blob: Blob; url: string; filename: string; savedUri?: string } | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  // v0.7.3 draft/apply: qikou = applied settings, qikouDraft = editing copy;
+  // detection fills pendingSegments (preview), 应用 commits to segments.
+  const [qikouDraft, setQikouDraft] = useState<QikouSettings>(initial.qikou);
+  const [pendingSegments, setPendingSegments] = useState<KeptSegment[] | null>(null);
+  const [qikouApplied, setQikouApplied] = useState(false);
+  const qikouUndoRef = useRef<{ segments: KeptSegment[]; qikou: QikouSettings } | null>(null);
+  const [denoiseDraft, setDenoiseDraft] = useState<DenoiseSettings>(defaultDenoise);
+  const [denoiseApplied, setDenoiseApplied] = useState<DenoiseSettings>(defaultDenoise);
+  const [abMode, setAbMode] = useState<'original' | 'processed'>('processed');
+  const previewAudioRef = useRef<{ ctx: AudioContext; source: MediaElementAudioSourceNode; chain: DenoiseChain; el: HTMLVideoElement } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileRef = useRef<File | null>(null);
@@ -140,6 +155,10 @@ export default function App() {
 
   function onPickVideo(file: File | undefined) {
     if (!file) return;
+    if (!isVideoFile(file.name, file.type)) {
+      setError(t('dropNotVideo', { names: file.name }));
+      return;
+    }
     setError('');
     fileRef.current = file;
     samplesRef.current = null;
@@ -152,6 +171,67 @@ export default function App() {
     setNotice(t('videoImported'));
   }
 
+  function handleDrop(files: FileList) {
+    const { videos, rejected } = classifyDrop(Array.from(files));
+    if (videos.length) {
+      onPickVideo(videos[0]);
+      if (rejected.length) setNotice(t('dropNotVideo', { names: rejected.map(f => f.name).join(', ') }));
+    } else if (rejected.length) {
+      setError(t('dropNotVideo', { names: rejected.map(f => f.name).join(', ') }));
+    }
+  }
+  /** Preview denoise graph (created once per video element). */
+  function ensurePreviewAudio() {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      const existing = previewAudioRef.current;
+      if (existing && existing.el === v) {
+        const fx = abMode === 'processed' ? { ...denoiseDraft, enabled: true } : denoiseDraft;
+        existing.chain.setSettings(fx);
+        try { existing.source.disconnect(); } catch { /* noop */ }
+        if (abMode === 'processed') {
+          existing.source.connect(existing.chain.input);
+          try { existing.chain.output.disconnect(); } catch { /* noop */ }
+          existing.chain.output.connect(existing.ctx.destination);
+        } else {
+          existing.source.connect(existing.ctx.destination);
+        }
+        void existing.ctx.resume().catch(() => undefined);
+        return;
+      }
+      const AudioCtx = window.AudioContext
+        || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(v);
+      const chain = buildDenoiseChain(ctx, denoiseDraft);
+      previewAudioRef.current = { ctx, source, chain, el: v };
+      if (abMode === 'processed') {
+        source.connect(chain.input);
+        chain.output.connect(ctx.destination);
+      } else {
+        source.connect(ctx.destination);
+      }
+      void ctx.resume().catch(() => undefined);
+    } catch { /* preview falls back to native audio */ }
+  }
+  function setAb(mode: 'original' | 'processed') {
+    setAbMode(mode);
+    setTimeout(ensurePreviewAudio, 0);
+  }
+  function applyDenoise() {
+    const applied = { ...denoiseDraft, enabled: true };
+    setDenoiseApplied(applied);
+    setDenoiseDraft(applied);
+    setNotice(t('denoiseAppliedState'));
+    setTimeout(ensurePreviewAudio, 0);
+  }
+  function disableDenoise() {
+    const applied = { ...denoiseApplied, enabled: false };
+    setDenoiseApplied(applied);
+    setDenoiseDraft(applied);
+  }
   function togglePlay() {
     const v = videoRef.current;
     if (!v || !videoUrl) return;
@@ -197,8 +277,9 @@ export default function App() {
     setError(''); setBusy(t('busyDetect'));
     try {
       const { samples, sampleRate } = await decodeSamples();
-      const a = analyzeQikou(samples, sampleRate, qikou, cues);
-      setSegments(a.kept.map(s => ({ ...s, enabled: true })));
+      const a = analyzeQikou(samples, sampleRate, qikouDraft, cues);
+      setPendingSegments(a.kept.map(s => ({ ...s, enabled: true })));
+      setQikouApplied(false);
       setAnalysis(
         t('analysisResult', {
           orig: fmt(a.durationSec), kept: fmt(a.keptSec), saved: a.savedSec.toFixed(1),
@@ -213,15 +294,34 @@ export default function App() {
     setError('');
     if (!cues.length) { setError(t('noCuesForGaps')); return; }
     if (!duration) { setError(t('importWaitDuration')); return; }
-    const gaps = detectSubtitleGaps(cues, qikou.minPauseSec, qikou.breathingPaddingSec, duration);
+    const gaps = detectSubtitleGaps(cues, qikouDraft.minPauseSec, qikouDraft.breathingPaddingSec, duration);
     const keptSegs = buildKeptSegments(gaps, duration);
-    setSegments(keptSegs);
+    setPendingSegments(keptSegs);
+    setQikouApplied(false);
     setAnalysis(t('gapsResult', {
       gaps: gaps.length, kept: keptSegs.length,
       dur: fmt(totalDuration(enabledSegments(keptSegs))),
     }));
   }
 
+  function applyQikou() {
+    if (!pendingSegments) return;
+    qikouUndoRef.current = { segments, qikou };
+    setSegments(pendingSegments);
+    setQikou(qikouDraft);
+    setPendingSegments(null);
+    setQikouApplied(true);
+    setNotice(t('draftApplied'));
+  }
+  function undoQikou() {
+    const snap = qikouUndoRef.current;
+    if (!snap) return;
+    setSegments(snap.segments);
+    setQikou(snap.qikou);
+    setQikouDraft(snap.qikou);
+    setQikouApplied(false);
+    qikouUndoRef.current = null;
+  }
   async function applyAdaptiveQikou() {
     setError(''); setBusy(t('busyAdaptive'));
     try {
@@ -233,7 +333,7 @@ export default function App() {
         tone = analyzeTone(samples, sampleRate, words);
       }
       const rec = recommendQikou(speech, tone);
-      setQikou(prev => applyAdaptive(prev, rec));
+      setQikouDraft(prev => applyAdaptive(prev, rec));
       setAnalysis(
         t('adaptiveResult', {
           min: rec.minPauseSec.toFixed(2), pad: rec.breathingPaddingSec.toFixed(2),
@@ -359,6 +459,7 @@ export default function App() {
         bgmTrack: bgmEnabled && !customBgmBufferRef.current ? bgmTrack : null,
         bgmBuffer: bgmEnabled ? customBgmBufferRef.current : null,
         bgmVolume,
+        denoise: denoiseApplied,
         onProgress: setExportProgress,
         isCancelled: () => cancelExportRef.current,
       });
@@ -394,7 +495,7 @@ export default function App() {
     <div className="app">
       <header>
         <h1>{t('appName')}</h1>
-        <span className="badge">{t('badge', { version: '0.7.2' })}</span>
+        <span className="badge">{t('badge', { version: '0.7.3' })}</span>
         <select aria-label={t('language')} value={lang}
           onChange={e => setLang(e.target.value as UiLang)}>
           <option value="zh-CN">{t('langZh')}</option>
@@ -403,8 +504,13 @@ export default function App() {
         </select>
       </header>
 
-      <section className="previewCard">
-        <div className="previewBox" ref={previewBoxRef}>
+      <section className="previewCard"
+        onDragEnter={e => { e.preventDefault(); setDragOver(true); }}
+        onDragOver={e => { e.preventDefault(); setDragOver(true); }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={e => { e.preventDefault(); setDragOver(false); handleDrop(e.dataTransfer.files); }}>
+        <div className="previewBox" ref={previewBoxRef}
+          style={dragOver ? { outline: '3px dashed #8a5cff', outlineOffset: -3 } : undefined}>
           {videoUrl ? (
             <video
               ref={videoRef}
@@ -420,6 +526,7 @@ export default function App() {
             <div className="emptyPreview">
               <p>{t('noVideo')}</p>
               <p className="muted">{t('noVideoHint')}</p>
+              <p className="muted">{t('dropHint')}</p>
             </div>
           )}
           <canvas ref={titleCanvasRef} className="titleOverlay" />
@@ -462,34 +569,46 @@ export default function App() {
           <section className="card">
             <h2>{t('cutTitle')}</h2>
             <div className="row">
-              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.gentle })}>{t('presetGentle')}</button>
-              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.standard })}>{t('presetStandard')}</button>
-              <button className="btn" onClick={() => setQikou({ ...qikou, ...QIKOU_PRESETS.strong })}>{t('presetStrong')}</button>
+              <button className="btn" onClick={() => setQikouDraft({ ...qikouDraft, ...QIKOU_PRESETS.gentle })}>{t('presetGentle')}</button>
+              <button className="btn" onClick={() => setQikouDraft({ ...qikouDraft, ...QIKOU_PRESETS.standard })}>{t('presetStandard')}</button>
+              <button className="btn" onClick={() => setQikouDraft({ ...qikouDraft, ...QIKOU_PRESETS.strong })}>{t('presetStrong')}</button>
               <button className="btn" onClick={applyAdaptiveQikou}>{t('adaptiveBtn')}</button>
             </div>
-            <label className="slider">{t('minPause', { v: qikou.minPauseSec.toFixed(2) })}
-              <input type="range" min={0.1} max={2} step={0.05} value={qikou.minPauseSec}
-                onChange={e => setQikou({ ...qikou, minPauseSec: Number(e.target.value) })} />
+            <label className="slider">{t('minPause', { v: qikouDraft.minPauseSec.toFixed(2) })}
+              <input type="range" min={0.1} max={2} step={0.05} value={qikouDraft.minPauseSec}
+                onChange={e => setQikouDraft({ ...qikouDraft, minPauseSec: Number(e.target.value) })} />
             </label>
-            <label className="slider">{t('padding', { v: qikou.breathingPaddingSec.toFixed(2) })}
-              <input type="range" min={0} max={0.6} step={0.01} value={qikou.breathingPaddingSec}
-                onChange={e => setQikou({ ...qikou, breathingPaddingSec: Number(e.target.value) })} />
+            <label className="slider">{t('padding', { v: qikouDraft.breathingPaddingSec.toFixed(2) })}
+              <input type="range" min={0} max={0.6} step={0.01} value={qikouDraft.breathingPaddingSec}
+                onChange={e => setQikouDraft({ ...qikouDraft, breathingPaddingSec: Number(e.target.value) })} />
             </label>
-            <label className="slider">{t('sensitivity', { v: qikou.noiseSensitivity })}
-              <input type="range" min={0} max={100} step={1} value={qikou.noiseSensitivity}
-                onChange={e => setQikou({ ...qikou, noiseSensitivity: Number(e.target.value) })} />
+            <label className="slider">{t('sensitivity', { v: qikouDraft.noiseSensitivity })}
+              <input type="range" min={0} max={100} step={1} value={qikouDraft.noiseSensitivity}
+                onChange={e => setQikouDraft({ ...qikouDraft, noiseSensitivity: Number(e.target.value) })} />
             </label>
             <label className="check">
-              <input type="checkbox" checked={qikou.syncSubtitleGaps}
-                onChange={e => setQikou({ ...qikou, syncSubtitleGaps: e.target.checked })} />
+              <input type="checkbox" checked={qikouDraft.syncSubtitleGaps}
+                onChange={e => setQikouDraft({ ...qikouDraft, syncSubtitleGaps: e.target.checked })} />
               {t('syncSubs')}
             </label>
             <div className="row">
-              <button className="btn primary" onClick={detectQikou} disabled={!videoUrl}>{t('detectQikou')}</button>
+              <button className="btn" onClick={detectQikou} disabled={!videoUrl}>{t('detectQikou')}</button>
               <button className="btn" onClick={detectBySubtitleGaps}>{t('detectByGaps')}</button>
-              <button className="btn" onClick={() => { setSegments([]); setAnalysis(''); }}>{t('clearCuts')}</button>
+              <button className="btn" onClick={() => { setSegments([]); setPendingSegments(null); setAnalysis(''); }}>{t('clearCuts')}</button>
             </div>
             {analysis && <p className="muted">{analysis}</p>}
+            {isDirty(qikouDraft, qikou) && <p className="warn">{t('draftDirty')}</p>}
+            {pendingSegments && (
+              <div className="row">
+                <button className="btn primary" onClick={applyQikou}>{t('qikouApply')}</button>
+              </div>
+            )}
+            {qikouApplied && (
+              <div className="row">
+                <span>{t('draftApplied')}</span>
+                <button className="btn" onClick={undoQikou}>{t('undoBtn')}</button>
+              </div>
+            )}
             {segments.length > 0 && (
               <>
                 <p>{t('keptSummary', { kept: kept.length, total: segments.length, dur: fmt(totalDuration(kept)) })}</p>
@@ -512,6 +631,36 @@ export default function App() {
               </>
             )}
             {!segments.length && <p className="muted">{t('notDetected', { v: defaultQikou().minPauseSec })}</p>}
+          </section>
+        )}
+
+        {tab === 'cut' && (
+          <section className="card">
+            <h2>{t('denoiseTitle')}</h2>
+            <p className="muted">{t('denoiseNote')}</p>
+            <div className="row">
+              {(['light', 'standard', 'strong'] as const).map(lv => (
+                <button key={lv} className={`btn ${denoiseDraft.level === lv ? 'primary' : ''}`}
+                  onClick={() => { setDenoiseDraft(d => ({ ...d, level: lv, strength: lv === 'light' ? 30 : lv === 'strong' ? 90 : 60 })); setTimeout(ensurePreviewAudio, 0); }}>
+                  {t(lv === 'light' ? 'denoiseLight' : lv === 'strong' ? 'denoiseStrong' : 'denoiseStandard')}
+                </button>
+              ))}
+            </div>
+            <label className="slider">{t('denoiseStrength', { v: denoiseDraft.strength })}
+              <input type="range" min={0} max={100} step={1} value={denoiseDraft.strength}
+                onChange={e => { setDenoiseDraft(d => ({ ...d, strength: Number(e.target.value) })); setTimeout(ensurePreviewAudio, 0); }} />
+            </label>
+            <div className="row">
+              <button className={`btn ${abMode === 'original' ? 'primary' : ''}`} onClick={() => setAb('original')}>{t('denoiseABOriginal')}</button>
+              <button className={`btn ${abMode === 'processed' ? 'primary' : ''}`} onClick={() => setAb('processed')}>{t('denoiseABProcessed')}</button>
+            </div>
+            {isDirty(denoiseDraft, denoiseApplied)
+              ? <p className="warn">{t('draftDirty')}</p>
+              : denoiseApplied.enabled ? <p>{t('denoiseAppliedState')}</p> : null}
+            <div className="row">
+              <button className="btn primary" onClick={applyDenoise} disabled={!videoUrl}>{t('denoiseApply')}</button>
+              {denoiseApplied.enabled && <button className="btn" onClick={disableDenoise}>{t('denoiseOff')}</button>}
+            </div>
           </section>
         )}
 
@@ -673,6 +822,8 @@ export default function App() {
               <li>{t('summaryFormat', { format: exportFormat ? exportFormat.label : t('formatUnsupported') })}</li>
             </ul>
             <p className="warn">{t('exportWarn')}</p>
+            <p className="muted">{t('exportDiffNote')}</p>
+            {denoiseApplied.enabled && <p>{t('denoiseAppliedState')}</p>}
             {!exporting ? (
               <button className="btn primary big" onClick={doExport} disabled={!videoUrl || !exportFormat}>
                 {t('startExport')}

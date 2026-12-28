@@ -263,3 +263,20 @@ export function cuesSourceToTimeline(cues: Cue[], clips: Clip[]): Cue[] {
   // normally source-ordered; reordered clips keep cue order by source).
   return rippleRemapCues(cues, kept);
 }
+
+/** Live preview summary shown while dragging 气口 parameters (v0.7.3). Pure. */
+export interface QikouPreview {
+  cutCount: number; savedSec: number; keptSec: number; durationSec: number;
+  overcut: boolean; hasCuts: boolean;
+}
+export function qikouPreview(a: QikouAnalysis | null): QikouPreview | null {
+  if (!a) return null;
+  return {
+    cutCount: a.silence.length,
+    savedSec: Math.round(a.savedSec * 10) / 10,
+    keptSec: a.keptSec,
+    durationSec: a.durationSec,
+    overcut: a.overcut,
+    hasCuts: a.silence.length > 0,
+  };
+}

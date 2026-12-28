@@ -27,6 +27,7 @@ const { safeSend, abortDownload } = require('./ipc-guard.cjs');
 const {
   UPDATE_API_URL, UPDATE_PAGE_URL, isUpdateHost, isAllowedUpdateUrl,
   parseDigest, verifyDigest, safeAssetFilename, summarizeRelease, githubErrorMessage,
+  parseLatestRedirectTag, fallbackSummary,
 } = require('./update.cjs');
 const { createSecretStore } = require('./secrets.cjs');
 /* Long-task registries, cleaned up on window close / before-quit so no
@@ -274,10 +275,123 @@ handle('transcode-preview', async (_e, filePath) => {
       : { ok: false, error: err.slice(-1200) || `ffmpeg exited ${code}` }));
   });
 });
-handle('pick-save-path', async () => {
-  const r = await dialog.showSaveDialog({ filters: [{ name: 'MP4 Video', extensions: ['mp4'] }] });
+handle('pick-save-path', async (_e, defaultName) => {
+  const safeName = typeof defaultName === 'string'
+    ? defaultName.replace(/[\\/:*?"<>|\0-\x1f]/g, '_').slice(0, 120) : '';
+  const r = await dialog.showSaveDialog({
+    defaultPath: safeName && /\.mp4$/i.test(safeName) ? safeName : undefined,
+    filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+  });
   return r.canceled ? null : r.filePath;
 });
+/* Reveal an exported file in Finder/Explorer. Only existing video files. */
+handle('show-in-folder', async (_e, filePath) => {
+  if (typeof filePath !== 'string' || !/\.(mp4|mov|webm|mkv|m4v)$/i.test(filePath)
+      || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile())
+    return { ok: false, error: 'Exported file not found.' };
+  shell.showItemInFolder(filePath);
+  return { ok: true };
+});
+/* v0.7.3 desktop MP4 export job: renderer sends the ffmpeg args built by
+   lib/exportMp4.ts plus temp-file payloads (ASS subtitles, generated BGM
+   WAVs) referenced by placeholder tokens. Main writes temps under
+   DATA_DIR/export-tmp, substitutes real paths, validates with the same
+   allowlist as ffmpeg-export, spawns bundled ffmpeg, streams progress
+   (parsed from stderr time=) and cleans temps up. */
+const EXPORT_TMP_EXTS = new Set(['.ass', '.srt', '.wav', '.mp3', '.m4a', '.aac', '.ogg']);
+function validateFfmpegArgs(args) {
+  if (!Array.isArray(args) || args[0] !== 'ffmpeg' || args.length > 400
+      || !args.every(a => typeof a === 'string' && a.length <= 65536 && !a.includes('\0')))
+    return 'Invalid ffmpeg command rejected.';
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    if (FFMPEG_BLOCKED.has(rest[i])
+        || (rest[i] === 'concat' && rest[i - 1] === '-f')
+        || (rest[i] === '0' && rest[i - 1] === '-safe'))
+      return `ffmpeg option not allowed: ${rest[i]}`;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rest[i]) && !rest[i].startsWith('file://'))
+      return 'Network URLs are not allowed in ffmpeg export (local-only).';
+    if (rest[i - 1] === '-i' && /^[a-z][a-z0-9+.-]*:/i.test(rest[i])
+        && !/^[a-z]:[\\/]/i.test(rest[i]) && !rest[i].startsWith('file://'))
+      return 'Only local file inputs are allowed in ffmpeg export.';
+    if (rest[i - 1] === '-i') {
+      const inputPath = rest[i].startsWith('file://')
+        ? require('url').fileURLToPath(rest[i]) : rest[i];
+      if (!fs.existsSync(inputPath) || !fs.statSync(inputPath).isFile())
+        return `ffmpeg input file not found: ${rest[i]}`;
+    }
+    if (['-filter_complex', '-vf', '-af', '-filter:v', '-filter:a'].includes(rest[i - 1])
+        && FFMPEG_FILTER_BLOCKED.test(rest[i]))
+      return 'That ffmpeg filter is not allowed (local-only export).';
+  }
+  const output = rest[rest.length - 1] || '';
+  if (output.startsWith('-') || !/\.(mp4|mov|webm|mkv|m4v)$/i.test(output))
+    return 'ffmpeg output must be an .mp4/.mov/.webm/.mkv file path.';
+  return null;
+}
+handle('ffmpeg-export-job', async (event, job) => new Promise((resolve) => {
+  const done = (r) => resolve(r);
+  if (!job || typeof job !== 'object' || !Array.isArray(job.args))
+    return done({ ok: false, error: 'Invalid export job.' });
+  const temps = Array.isArray(job.tempFiles) ? job.tempFiles : [];
+  if (temps.length > 40) return done({ ok: false, error: 'Too many export temp files.' });
+  const tmpDir = path.join(DATA_DIR, 'export-tmp');
+  const written = [];
+  const cleanup = () => { for (const f of written) { try { fs.unlinkSync(f); } catch { /* gone */ } } };
+  let args = job.args.slice();
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    for (const tf of temps) {
+      if (!tf || typeof tf.token !== 'string' || !/^__PH_TMP_[A-Z0-9_]+__$/.test(tf.token)
+          || typeof tf.ext !== 'string' || !EXPORT_TMP_EXTS.has(tf.ext.toLowerCase()))
+        { cleanup(); return done({ ok: false, error: 'Invalid export temp file.' }); }
+      const buf = typeof tf.contentBase64 === 'string'
+        ? Buffer.from(tf.contentBase64, 'base64')
+        : Buffer.from(String(tf.content || ''), 'utf8');
+      if (buf.length > 40_000_000) { cleanup(); return done({ ok: false, error: 'Export temp file too large.' }); }
+      const file = path.join(tmpDir, `tmp-${crypto.randomBytes(8).toString('hex')}${tf.ext.toLowerCase()}`);
+      fs.writeFileSync(file, buf);
+      written.push(file);
+      // Substitute the token: exact arg (input path) or inside the filter
+      // graph (subtitles path, escaped for the filter parser).
+      const escaped = file.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+      args = args.map(a => a === tf.token ? file : a.split(tf.token).join(escaped));
+    }
+  } catch (e) {
+    cleanup();
+    return done({ ok: false, error: `Could not prepare export files: ${String(e && e.message || e)}` });
+  }
+  const invalid = validateFfmpegArgs(args);
+  if (invalid) { cleanup(); return done({ ok: false, error: invalid }); }
+  const output = args[args.length - 1];
+  const durationSec = typeof job.durationSec === 'number' && job.durationSec > 0 ? job.durationSec : 0;
+  const bin = ffmpegPath() || 'ffmpeg';
+  const proc = trackProc(spawn(bin, args.slice(1)));
+  let err = ''; let lastPct = -1;
+  proc.stderr.on('data', d => {
+    const text = d.toString();
+    err = (err + text).slice(-8000);
+    if (durationSec > 0) {
+      const m = text.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g);
+      if (m && m.length) {
+        const last = m[m.length - 1].slice(5).split(':').map(Number);
+        const sec = last[0] * 3600 + last[1] * 60 + last[2];
+        const pct = Math.min(99, Math.floor(sec / durationSec * 100));
+        if (pct !== lastPct) {
+          lastPct = pct;
+          safeSend(event.sender, 'ffmpeg-export-progress', { pct });
+        }
+      }
+    }
+  });
+  proc.on('error', e => { cleanup(); done({ ok: false, error: `ffmpeg not available (${bin}): ${e}. Bundled ffmpeg is included in packaged builds; in dev run npm install.` }); });
+  proc.on('close', code => {
+    cleanup();
+    const ok = code === 0 && fs.existsSync(output) && fs.statSync(output).size > 0;
+    if (ok) safeSend(event.sender, 'ffmpeg-export-progress', { pct: 100 });
+    done({ ok, output: ok ? output : '', error: ok ? '' : (err.slice(-2000) || `ffmpeg exited ${code}`) });
+  });
+}));
 
 /* ---------------- model manager ---------------- */
 const MODEL_CATALOG = [
@@ -803,12 +917,39 @@ function httpsGetUpdateJson(url, redirects = 0) {
   });
 }
 
+/* Fallback version check via the github.com releases/latest redirect.
+   The REST API is unauthenticated (60 req/hour/IP) and rate-limiting is
+   the likely reason v0.7.1 never showed the v0.7.2 banner: the failure
+   was silent and there was no retry. The web redirect is not API-quota
+   limited, so we can still detect + announce a new version (asset/digest
+   unknown -> download page, stated honestly). Verified live 2026-12-28:
+   API returned 403 rate-limit while this redirect returned v0.7.2. */
+function httpsHeadLatestTag() {
+  return new Promise((resolve) => {
+    const req = https.request(UPDATE_PAGE_URL, {
+      method: 'HEAD', headers: { 'User-Agent': 'ph-ai-talking-editor' },
+    }, (res) => {
+      res.resume();
+      resolve(parseLatestRedirectTag(res.headers.location));
+    });
+    req.setTimeout(15_000, () => req.destroy(new Error('timeout')));
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
 async function doUpdateCheck() {
   updateActive = true;
   try {
     const { status, headers, bodyText } = await httpsGetUpdateJson(UPDATE_API_URL);
     if (status !== 200) {
       const info = githubErrorMessage(status, headers);
+      const tag = await httpsHeadLatestTag();
+      const fb = tag && fallbackSummary(tag, app.getVersion(), info.message);
+      if (fb) {
+        lastUpdate = fb;
+        const { assetUrl, ...publicSummary } = fb;
+        return { ok: true, ...publicSummary, rateLimited: info.rateLimited, resetAt: info.resetAt };
+      }
       return { ok: false, error: info.message, rateLimited: info.rateLimited, resetAt: info.resetAt };
     }
     let json;
@@ -825,7 +966,15 @@ async function doUpdateCheck() {
     const { assetUrl, ...publicSummary } = summary;
     return { ok: true, ...publicSummary };
   } catch (e) {
-    return { ok: false, error: `检查更新失败：无法连接 GitHub（${String(e && e.message || e)}）。请检查网络后重试，或打开下载页。` };
+    const msg = `检查更新失败：无法连接 GitHub（${String(e && e.message || e)}）。请检查网络后重试，或打开下载页。`;
+    const tag = await httpsHeadLatestTag().catch(() => null);
+    const fb = tag && fallbackSummary(tag, app.getVersion(), msg);
+    if (fb) {
+      lastUpdate = fb;
+      const { assetUrl, ...publicSummary } = fb;
+      return { ok: true, ...publicSummary };
+    }
+    return { ok: false, error: msg };
   } finally {
     updateActive = false;
   }
@@ -911,7 +1060,9 @@ handle('update-download', async (event) => {
   const control = { cancelled: false, req: null, res: null, out: null, abort: null };
   updateControl = control;
   try {
-    if (!lastUpdate || !lastUpdate.updateAvailable) {
+    if (!lastUpdate || !lastUpdate.updateAvailable || lastUpdate.fallback) {
+      // Fallback summaries have no asset/digest: retry the API once in case
+      // the rate limit has reset, so a verified download becomes possible.
       const checked = await doUpdateCheck();
       if (!checked.ok) return checked;
       if (!lastUpdate.updateAvailable)

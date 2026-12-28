@@ -1,11 +1,8 @@
 /**
- * v0.6.0 P0+P1+P2 — 「爆款口播」一键配方 + 内置素材生态 + 语义 B-roll / AI 生图接入层.
- *
- * Target-effect parameters measured from Maria's edited reference video
- * (目标效果差距分析.md): pauses cut hard (265s→229s, >0.5s pauses 29→2),
- * yellow/black-outline 2–4 word subtitles at 65–75% frame height + white
- * serif emphasis sentences, ~17 B-roll switches per 229s (split/full),
- * loudness raised, ~120% framing.
+ * Built-in asset ecosystem + semantic B-roll / AI image layer.
+ * (The v0.6 one-click recipe panel was removed in v0.7.3 per Maria's
+ * feedback; subtitle presets, BGM/SFX, scene assets, B-roll planning and
+ * cut-transition suggestions remain as independent features.)
  *
  * Honesty rules: built-in BGM/scene assets are procedurally generated in
  * this file (no copyrighted material, NOT AI-generated photos) and labeled
@@ -16,20 +13,6 @@
 import type { BrollItem, Cue } from './types';
 import { uid } from './types';
 
-/* ---------------- P0: viral recipe constants ---------------- */
-export const VIRAL_RECIPE = {
-  // Measured on Maria's original (265s): 0.4/0.08/75 over-cuts to 199.9s;
-  // 0.4/0.15/65 lands at 226.3s ≈ reference film 228.8s, 1 silence ≥0.5s left.
-  qikou: { minPauseSec: 0.4, breathingPaddingSec: 0.15, noiseSensitivity: 65 },
-  baseScale: 1.2,                 // 构图放大 120%
-  aspect: '9:16' as const,
-  // Reference film measured -26.6 LUFS integrated (quiet); platform
-  // publishing guidance is ≈ -16 LUFS, so the recipe targets -16
-  // (RMS-dBFS approximation used by audioFx normalization).
-  targetLoudnessDb: -16,
-  bgmVolume: 0.16,                // pad under voice; ducking lowers further
-  bgmDucking: 0.65,
-};
 export interface SubtitlePreset {
   id: 'viral' | 'emphasis';
   color: string; stroke: string; strokeWidth: number;

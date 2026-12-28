@@ -77,3 +77,20 @@ code{background:#0d1020;border:1px solid #2c3350;border-radius:5px;padding:1px 5
 .chip-row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .chip-row button.on{background:#7b2ff7;border-color:#7b2ff7}
 .update-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;background:#123524;border-bottom:1px solid #1f5c3d;color:#d7ffe9;font-size:14px}
+
+/* v0.7.3 */
+.drop-overlay{position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;background:rgba(20,26,54,.82);border:3px dashed #8a5cff;color:#fff;font-size:26px;font-weight:700;pointer-events:none;text-align:center;padding:24px}
+.dropzone{border:2px dashed #3a4470;border-radius:12px;padding:22px;text-align:center;color:#aab3d6;cursor:pointer;margin:14px 0;background:#12162a}
+.dropzone.drag-over{border-color:#8a5cff;background:#1d2450;color:#fff}
+.modal-overlay{position:fixed;inset:0;z-index:210;display:flex;align-items:center;justify-content:center;background:rgba(5,8,20,.68);padding:20px}
+.modal-card{background:#171c38;border:1px solid #3a4470;border-radius:14px;padding:22px;max-width:460px;width:100%;box-shadow:0 18px 50px rgba(0,0,0,.5)}
+.draft-box{border:1px solid #2c3560;border-radius:10px;padding:10px 12px;margin:10px 0;background:#10142c}
+.draft-dirty{color:#ffd166;font-weight:700;margin:6px 0}
+.draft-applied{color:#5ee08a;font-weight:700;margin:6px 0}
+.qikou-mark{position:absolute;top:0;bottom:0;background:repeating-linear-gradient(45deg,rgba(255,56,96,.55),rgba(255,56,96,.55) 6px,rgba(255,56,96,.25) 6px,rgba(255,56,96,.25) 12px);border-left:1px solid #ff3860;border-right:1px solid #ff3860;z-index:2;pointer-events:none}
+.scrub-ruler{position:relative;height:28px;background:#0d1020;border-radius:8px;margin-top:6px;min-width:100%;cursor:pointer;touch-action:none}
+.scrub-handle{position:absolute;top:2px;width:20px;height:24px;margin-left:-10px;background:#ff3860;border:2px solid #fff;border-radius:6px;cursor:grab;z-index:4;box-shadow:0 2px 8px rgba(0,0,0,.5)}
+.scrub-handle:active{cursor:grabbing}
+.scrub-bubble{position:absolute;bottom:28px;left:50%;transform:translateX(-50%);background:#fff;color:#111;border-radius:6px;padding:2px 8px;font-size:12px;font-weight:700;white-space:nowrap}
+.scrub-slider{cursor:grab}
+.scrub-slider:active{cursor:grabbing}

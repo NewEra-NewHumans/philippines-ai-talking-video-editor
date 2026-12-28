@@ -133,7 +133,7 @@ describe('audio param mapping', () => {
   it('hum notch + highpass + EQ presets map through', () => {
     const p = audioParams({ ...defaultAudioFx(), humNotch: 50, highPass: true, voicePreset: 'broadcast' });
     expect(p.notchHz).toBe(50);
-    expect(p.highPassHz).toBe(80);
+    expect(p.highPassHz).toBe(100); // v0.7.3: standard level maps high-pass to 100Hz
     expect(p.eq.length).toBe(4);
     expect(audioParams({ ...defaultAudioFx(), humNotch: 0 }).notchHz).toBeNull();
   });

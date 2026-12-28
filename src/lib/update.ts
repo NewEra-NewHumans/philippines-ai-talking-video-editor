@@ -34,6 +34,10 @@ export interface UpdateCheckResult {
   error?: string;
   rateLimited?: boolean;
   resetAt?: string;
+  /** True when the API was rate-limited/unreachable and the version was
+   *  confirmed via the releases-page redirect (no asset/digest known). */
+  fallback?: boolean;
+  fallbackReason?: string;
 }
 
 export interface UpdateDownloadResult {
@@ -56,6 +60,11 @@ export interface UpdateProgress {
 /** localStorage keys (renderer preferences only; no secrets here). */
 export const AUTO_UPDATE_KEY = 'ph-auto-update-check';
 export const UPDATE_DISMISSED_KEY = 'ph-update-dismissed-version';
+export const UPDATE_SNOOZE_KEY = 'ph-update-snooze-until';
+export const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000; // 稍后提醒: 24h 不再弹窗
+/** The one and only update source: Maria's own GitHub repository. */
+export const UPDATE_REPO = 'NewEra-NewHumans/philippines-ai-talking-video-editor';
+export const UPDATE_SOURCE_LABEL = `github.com/${UPDATE_REPO}`;
 
 /** Auto-check defaults ON (Maria asked for online updates) but only checks
  *  the version — downloading always needs an explicit click. */
@@ -73,4 +82,34 @@ export function shouldShowUpdateBanner(
 ): boolean {
   return !!(result && result.ok && result.updateAvailable && result.version
     && result.version !== dismissedVersion);
+}
+
+/** Snooze ("稍后提醒") state: popup suppressed until this timestamp,
+ *  but the banner stays visible. Pure helpers for tests. */
+export function loadSnoozeUntil(storage: Pick<Storage, 'getItem'> = localStorage): number {
+  try { const v = Number(storage.getItem(UPDATE_SNOOZE_KEY)); return isFinite(v) && v > 0 ? v : 0; }
+  catch { return 0; }
+}
+export function saveSnoozeUntil(until: number, storage: Pick<Storage, 'setItem'> = localStorage): void {
+  try { storage.setItem(UPDATE_SNOOZE_KEY, String(until)); } catch { /* private mode */ }
+}
+export function isSnoozed(now: number, snoozeUntil: number): boolean {
+  return snoozeUntil > now;
+}
+/**
+ * Popup shows when a newer version exists and the user has not snoozed it
+ * within 24h. Dismissing a version permanently (old behaviour) is gone:
+ * the banner always remains until the update is installed.
+ */
+export function shouldShowUpdatePopup(
+  result: UpdateCheckResult | null,
+  now: number,
+  snoozeUntil: number,
+): boolean {
+  return !!(result && result.ok && result.updateAvailable && result.version
+    && !isSnoozed(now, snoozeUntil));
+}
+/** Banner: any newer version, regardless of snooze/dismiss history. */
+export function shouldShowUpdateBannerV2(result: UpdateCheckResult | null): boolean {
+  return !!(result && result.ok && result.updateAvailable && result.version);
 }
