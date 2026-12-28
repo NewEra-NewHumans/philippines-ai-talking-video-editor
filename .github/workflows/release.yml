@@ -2,7 +2,11 @@ name: Build releases (Windows + macOS + Android + iOS)
 # Builds desktop 6 packages + Android APK (debug-signed, sideloadable) +
 # iOS unsigned build (compile verification only; needs an Apple Developer
 # account to install) and publishes them to a GitHub Release.
-# Trigger: Actions tab Run workflow (default v0.7.1) or push a v* tag.
+# Trigger: Actions tab Run workflow (default v0.7.3) or push a v* tag.
+# Split publish: Windows/Android publish first, macOS and iOS append to
+# the same Release when ready; a platform with no runner never blocks
+# packages that already built. Publish jobs share one concurrency group
+# so Release creation/uploads are serialized (no create race).
 # All actions are pinned to verified full commit SHAs (tag in comment).
 permissions:
   contents: read
@@ -12,7 +16,7 @@ on:
       version:
         description: "Release 版本（格式 vX.Y.Z）"
         required: true
-        default: "v0.7.1"
+        default: "v0.7.3"
         type: string
   push:
     tags: ["v*"]
@@ -52,6 +56,66 @@ jobs:
           echo "vernum=$VERNUM" >> "$GITHUB_OUTPUT"
       - run: npm ci
       - run: npm test
+      - name: Generate release notes (shared by split publish jobs)
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          VERNUM: ${{ steps.v.outputs.vernum }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          # 菲律宾AI真人口播剪辑 __VERSION__
+
+          专为菲律宾真人口播创作者设计的 AI 智能剪辑软件：Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，**全部本地运行，不上传云端**。
+
+          > 本版分批发布：Windows / Android 包先到，macOS / iOS 包构建完成后自动补挂到本页。某个平台暂时没看到包，是还在构建，不是取消。
+
+          ## 本版更新
+          - 视频拖拽进窗口即可导入
+          - 人声降噪增强：压背景噪声/电流声、增强人声、小声拉响，强度可调、原声/处理后试听、应用后导出真正生效
+          - 气口剪辑与 AI 快速剪辑：调节先预览（剪几段/省几秒），点「应用」才生效，可撤销
+          - 桌面 MP4 导出正式接通（气口剪切+降噪+字幕标题+BGM 进成片）
+          - 抠像边缘精修（羽化/收缩扩张/头发保护）；时间轴音效可删、播放头滑杆可拖动
+          - 移除「爆款口播一键配方」
+          - 软件内自动更新修复：启动自动查本仓库新版并弹窗推送（更新源为本 GitHub 仓库）
+
+          ## 下载哪个包（共 8 个，分批补齐）
+
+          ### Windows
+          | 文件 | 类型 | 适合谁 |
+          |---|---|---|
+          | `菲律宾AI真人口播剪辑-Setup-__VERNUM__.exe` | **安装版** | 长期使用（推荐） |
+          | `菲律宾AI真人口播剪辑-免安装-__VERNUM__.exe` | **免安装版** | 先试用，双击直接运行 |
+
+          首次运行可能弹出 SmartScreen 蓝色提示（未做代码签名），点「更多信息」→「仍要运行」。首次用自动字幕时下载识别模型（默认 small，约 500 MB）到本机，之后完全离线。
+          **旧版用户请手动下载安装一次本版**：旧版更新检查有缺陷可能弹不出新版提示；装上本版后，以后新版在软件内自动推送（启动自动查、弹窗提醒、确认后下载校验 SHA256，Windows 安装版校验后启动安装向导，免安装版提示手动替换）。
+
+          ### macOS
+          先确认芯片：苹果菜单 →「关于本机」，Apple M 系列选 **arm64**，Intel 选 **x64**。
+          | 文件 | 类型 |
+          |---|---|
+          | `菲律宾AI真人口播剪辑-__VERNUM__-arm64.dmg` / `-x64.dmg` | **安装版** |
+          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-arm64.zip` / `-mac-x64.zip` | **免安装版** |
+
+          未做苹果签名公证，首次打开提示「无法验证开发者」属正常：右键应用 →「打开」，或系统设置 → 隐私与安全性 →「仍要打开」。自动更新下载校验后提示手动拖入「应用程序」替换。
+
+          ### Android
+          `philippines-ai-talking-editor-__VERNUM__-android.apk`：传到手机打开安装，首次需允许「安装未知应用」。debug 签名可侧载、非商店签名。**移动端本地语音识别待接入**，字幕用桌面版生成 SRT 导入。
+
+          ### iOS（未签名，普通 iPhone 装不上）
+          `philippines-ai-talking-editor-__VERNUM__-ios-unsigned.zip` 为编译验证的未签名包。**无 Apple Developer 账号和签名，普通 iPhone 无法直接安装**；TestFlight/上架需开发者账号。
+
+          ## 已知限制
+          - 未做代码签名/公证；Android debug 签名；iOS 未签名装不上
+          - 突发性背景声（如动物叫）降噪只能大幅减弱，不能保证完全消除
+          - Taglish 识别为尽力而为，低置信度字幕标记「需检查」
+          - 移动端本地 ASR 待接入；移动端导出为实时渲染
+
+          详细说明见仓库 README 与《下载安装说明》。
+          EOF
+          sed -i "s/__VERSION__/$VERSION/g; s/__VERNUM__/$VERNUM/g" release-notes.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-notes
+          path: release-notes.md
   windows:
     needs: version
     runs-on: windows-latest
@@ -173,94 +237,115 @@ jobs:
         with:
           name: ios-unsigned
           path: philippines-ai-talking-editor-*-ios-unsigned.zip
-  release:
-    needs: [version, windows, macos, android, ios]
+
+  # --- Split publish: each platform group publishes as soon as it built.
+  # Shared concurrency group serializes Release create/upload across jobs
+  # and runs; upload --clobber makes re-runs idempotent.
+  release-windows-android:
+    needs: [version, windows, android]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.version.outputs.version }}
-      VERNUM: ${{ needs.version.outputs.vernum }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: windows-installer-and-portable
-          path: dist/windows
+        with: { name: release-notes, path: dist/notes }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: macos-dmg-and-zip
-          path: dist/macos
+        with: { name: windows-installer-and-portable, path: dist/windows }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: android-apk
-          path: dist/android
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ios-unsigned
-          path: dist/ios
-      - name: Publish GitHub Release
+        with: { name: android-apk, path: dist/android }
+      - name: Publish Windows + Android packages
         run: |
           set -euo pipefail
           shopt -s nullglob
-          FILES=(dist/windows/*.exe dist/macos/*.dmg dist/macos/*.zip dist/android/*.apk dist/ios/*.zip)
-          echo "Release $VERSION assets:"
+          FILES=(dist/windows/*.exe dist/android/*.apk)
           printf '  %s\n' "${FILES[@]}"
-          if [ "${#FILES[@]}" -ne 8 ]; then
-            echo "Expected exactly 8 package files (6 desktop + APK + iOS unsigned), found ${#FILES[@]}" >&2
-            exit 1
+          if [ "${#FILES[@]}" -ne 3 ]; then
+            echo "Expected 3 files (2 Windows exe + 1 APK), found ${#FILES[@]}" >&2; exit 1
           fi
-          cat > release-notes.md <<'EOF'
-          # 菲律宾AI真人口播剪辑 __VERSION__
-
-          专为菲律宾真人口播创作者设计的 AI 智能剪辑软件：Tagalog / Taglish / 菲律宾英语语音识别、智能气口剪辑、批量剪辑、自动字幕，**全部本地运行，不上传云端**。v0.7.1 新增桌面联网自动更新、Android 版与 iOS 工程（未签名，见下）。
-
-          ## 下载哪个包（共 8 个）
-
-          ### Windows
-          | 文件 | 类型 | 适合谁 |
-          |---|---|---|
-          | `菲律宾AI真人口播剪辑-Setup-__VERNUM__.exe` | **安装版** | 长期使用（推荐）。双击按向导安装；以后可软件内一键升级 |
-          | `菲律宾AI真人口播剪辑-免安装-__VERNUM__.exe` | **免安装版** | 先试用。双击直接运行；升级时软件下载新版后提示手动替换 |
-
-          1. 首次运行可能弹出 SmartScreen 蓝色提示（未做代码签名），点「更多信息」→「仍要运行」。
-          2. 首次用自动字幕时下载识别模型（默认 small，约 500 MB）到本机，之后完全离线。
-
-          ### macOS
-          先确认芯片：苹果菜单 →「关于本机」，Apple M 系列选 **arm64**，Intel 选 **x64**。
-          | 文件 | 类型 |
-          |---|---|
-          | `菲律宾AI真人口播剪辑-__VERNUM__-arm64.dmg` / `-x64.dmg` | **安装版** |
-          | `菲律宾AI真人口播剪辑-__VERNUM__-mac-arm64.zip` / `-mac-x64.zip` | **免安装版** |
-
-          首次打开提示「无法验证开发者」（未做苹果签名公证，正常提示）：右键应用 →「打开」，或系统设置 → 隐私与安全性 →「仍要打开」。若旧版（v0.7.0 及以前）弹「已损坏，无法打开」，不要移到废纸篓：把应用拖进「应用程序」后在终端执行 `xattr -cr "/Applications/菲律宾AI真人口播剪辑.app"` 再打开；v0.7.1 起已修复打包签名，不应再弹「已损坏」。自动更新下载校验后提示手动拖入「应用程序」替换（未签名无法静默升级）。
-
-          ### Android
-          `philippines-ai-talking-editor-__VERNUM__-android.apk`：传到手机打开安装，首次需允许「安装未知应用」。debug 签名可侧载、非商店签名。触屏版含气口剪切、字幕 SRT 导入编辑、标题库、BGM、导出；**移动端本地语音识别待接入**，字幕用桌面版生成 SRT 导入。
-
-          ### iOS（未签名，普通 iPhone 装不上）
-          `philippines-ai-talking-editor-__VERNUM__-ios-unsigned.zip` 为 CI 编译验证的未签名包。**无 Apple Developer 账号（$99/年）和签名，普通 iPhone 无法直接安装**；TestFlight/上架需开发者账号。
-
-          ## 自动更新（v0.7.1 起）
-          桌面版启动后自动查本仓库 Release（设置可关），新版横幅提示、确认后才下载并校验 SHA256；Windows 安装版校验后启动安装向导，免安装版/macOS 提示手动替换。这一版需手动装一次，自动更新全流程从下一版起验证。视频与模型仍纯本地。
-
-          ## 已知限制
-          - 未做代码签名/公证；Android debug 签名；iOS 未签名装不上
-          - Taglish 识别为尽力而为，低置信度字幕标记「需检查」
-          - 移动端本地 ASR 待接入；移动端导出为实时渲染
-          - large-v3 模型建议 NVIDIA 显卡，CPU 推荐 small
-
-          详细说明见仓库 README 与《下载安装说明》。
-          EOF
-          sed -i "s/__VERSION__/$VERSION/g; s/__VERNUM__/$VERNUM/g" release-notes.md
           TITLE="菲律宾AI真人口播剪辑 $VERSION"
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "Release $VERSION exists — updating notes and overwriting assets."
-            gh release edit "$VERSION" --title "$TITLE" --notes-file release-notes.md
+            gh release edit "$VERSION" --title "$TITLE" --notes-file dist/notes/release-notes.md --latest
             gh release upload "$VERSION" "${FILES[@]}" --clobber
           else
-            gh release create "$VERSION" "${FILES[@]}" \
-              --title "$TITLE" --notes-file release-notes.md
+            gh release create "$VERSION" "${FILES[@]}" --title "$TITLE" \
+              --notes-file dist/notes/release-notes.md --latest \
+              || gh release upload "$VERSION" "${FILES[@]}" --clobber
+          fi
+          gh release view "$VERSION" --json url --jq .url
+  release-macos:
+    needs: [version, macos]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: release-notes, path: dist/notes }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: macos-dmg-and-zip, path: dist/macos }
+      - name: Append macOS packages to Release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(dist/macos/*.dmg dist/macos/*.zip)
+          printf '  %s\n' "${FILES[@]}"
+          if [ "${#FILES[@]}" -ne 4 ]; then
+            echo "Expected 4 macOS files (2 dmg + 2 zip), found ${#FILES[@]}" >&2; exit 1
+          fi
+          TITLE="菲律宾AI真人口播剪辑 $VERSION"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "${FILES[@]}" --clobber
+          else
+            gh release create "$VERSION" "${FILES[@]}" --title "$TITLE" \
+              --notes-file dist/notes/release-notes.md --latest \
+              || gh release upload "$VERSION" "${FILES[@]}" --clobber
+          fi
+          gh release view "$VERSION" --json url --jq .url
+  release-ios:
+    needs: [version, ios]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: release-notes, path: dist/notes }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: ios-unsigned, path: dist/ios }
+      - name: Append iOS unsigned package to Release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(dist/ios/*.zip)
+          printf '  %s\n' "${FILES[@]}"
+          if [ "${#FILES[@]}" -ne 1 ]; then
+            echo "Expected 1 iOS unsigned zip, found ${#FILES[@]}" >&2; exit 1
+          fi
+          TITLE="菲律宾AI真人口播剪辑 $VERSION"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "${FILES[@]}" --clobber
+          else
+            gh release create "$VERSION" "${FILES[@]}" --title "$TITLE" \
+              --notes-file dist/notes/release-notes.md --latest \
+              || gh release upload "$VERSION" "${FILES[@]}" --clobber
           fi
           gh release view "$VERSION" --json url --jq .url
