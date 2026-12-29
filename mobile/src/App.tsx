@@ -26,8 +26,11 @@ import {
 import { titleCategoryLabel } from './lib/titles';
 import {
   buildDenoiseChain, classifyDrop, defaultDenoise, isDirty, isVideoFile,
+  measureNoiseStats, denoiseParams,
   type DenoiseChain, type DenoiseSettings,
 } from './lib/denoise';
+import { detectRetakes, wordsFromCuesForRetake, type RetakeCandidate } from './lib/retake';
+const REVIEW_SPEEDS = [0.5, 1, 1.5, 2, 4];
 
 type Tab = 'cut' | 'subtitle' | 'title' | 'bgm' | 'export';
 
@@ -53,6 +56,11 @@ export default function App() {
   const [current, setCurrent] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [reviewMode, setReviewMode] = useState(false);
+  const [retakes, setRetakes] = useState<RetakeCandidate[]>([]);
+  const [retakeChecked, setRetakeChecked] = useState<Set<string>>(new Set());
+  const [retakeRan, setRetakeRan] = useState(false);
   const [cues, setCues] = useState<Cue[]>(initial.cues);
   const [qikou, setQikou] = useState<QikouSettings>(initial.qikou);
   const [segments, setSegments] = useState<KeptSegment[]>(initial.segments);
@@ -235,17 +243,66 @@ export default function App() {
   function togglePlay() {
     const v = videoRef.current;
     if (!v || !videoUrl) return;
+    v.playbackRate = playbackRate;
     if (v.paused) { void v.play().catch(fail); } else v.pause();
   }
 
+  function setRate(r: number) {
+    setPlaybackRate(r);
+    const v = videoRef.current;
+    if (v) { v.playbackRate = r; (v as unknown as { preservesPitch: boolean }).preservesPitch = true; }
+  }
   function onTimeUpdate() {
     const v = videoRef.current;
     if (!v) return;
     setCurrent(v.currentTime);
-    if (skipCuts && kept.length && !v.paused) {
-      const next = nextKeptStart(v.currentTime, kept);
-      if (next !== null && next - v.currentTime > 0.05) v.currentTime = next;
+    // Preview/review skip: applied segments, or pending (draft) detection
+    // results before applying — with a short volume dip anti-click.
+    const previewKept = pendingSegments?.length
+      ? enabledSegments(pendingSegments) : kept;
+    if ((skipCuts || reviewMode) && previewKept.length && !v.paused) {
+      const next = nextKeptStart(v.currentTime, previewKept);
+      if (next !== null && next - v.currentTime > 0.05) {
+        const vol = v.volume;
+        v.volume = vol * 0.05;
+        v.currentTime = next;
+        window.setTimeout(() => { if (videoRef.current) videoRef.current.volume = vol; }, 70);
+      }
     }
+  }
+  function runRetakeDetect() {
+    if (!cues.length) { setRetakes([]); setRetakeRan(true); setNotice(t('retakeNeedCues')); return; }
+    const { words } = wordsFromCuesForRetake(cues);
+    const found = detectRetakes(words);
+    setRetakes(found);
+    setRetakeChecked(new Set(found.map(f => f.id)));
+    setRetakeRan(true);
+    setNotice(found.length ? `${found.length}` : t('retakeNone'));
+  }
+  function applyRetakes() {
+    const chosen = retakes.filter(r => retakeChecked.has(r.id));
+    if (!chosen.length || !duration) return;
+    // Disable (not delete) the retake ranges: split kept segments around
+    // them and mark the retake pieces disabled, so it stays reversible.
+    const base = segments.length ? segments : [{ start: 0, end: duration, enabled: true }];
+    const next: KeptSegment[] = [];
+    for (const seg of base) {
+      let parts: KeptSegment[] = [seg];
+      for (const r of chosen) {
+        parts = parts.flatMap(part => {
+          if (r.end <= part.start || r.start >= part.end) return [part];
+          const out: KeptSegment[] = [];
+          if (r.start > part.start + 0.03) out.push({ ...part, end: r.start });
+          out.push({ start: Math.max(part.start, r.start), end: Math.min(part.end, r.end), enabled: false });
+          if (r.end < part.end - 0.03) out.push({ ...part, start: r.end });
+          return out;
+        });
+      }
+      next.push(...parts.filter(x => x.end - x.start > 0.03));
+    }
+    setSegments(next);
+    setRetakes([]); setRetakeChecked(new Set()); setRetakeRan(false);
+    setNotice(t('retakeApplied', { n: chosen.length }));
   }
 
   /** WebAudio 解码原视频音频 → 单声道 16kHz 样本（缓存）。 */
@@ -542,7 +599,49 @@ export default function App() {
             {playing ? t('pause') : t('play')}
           </button>
           <span className="time">{fmt(current)} / {fmt(duration)}</span>
+          {REVIEW_SPEEDS.map(r => (
+            <button key={r} className={`btn ${playbackRate === r ? 'primary' : ''}`}
+              onClick={() => setRate(r)}>{r}×</button>))}
+          {!reviewMode
+            ? <button className="btn primary" disabled={!videoUrl}
+                onClick={() => { setReviewMode(true); setSkipCuts(true); const v = videoRef.current; if (v) { v.currentTime = 0; v.playbackRate = playbackRate; void v.play().catch(fail); } }}>
+                🎬 {t('reviewEnter')}</button>
+            : <button className="btn" onClick={() => setReviewMode(false)}>{t('reviewExit')}</button>}
         </div>
+        {reviewMode && (() => {
+          const previewSegs = pendingSegments?.length ? pendingSegments : segments;
+          const idx = previewSegs.findIndex(sg => current >= sg.start && current < sg.end);
+          const cur = idx >= 0 ? previewSegs[idx] : null;
+          return (
+            <div className="card">
+              <h2>{t('reviewTitle')}</h2>
+              <p className="muted">{t('reviewNote')}</p>
+              {cur && <p>{t('reviewSegment', { n: idx + 1, total: previewSegs.length })} · {fmt(cur.start)}–{fmt(cur.end)}</p>}
+              <div className="row">
+                <button className="btn primary" disabled={!cur} onClick={() => {
+                  if (!cur) return;
+                  const apply = (list: KeptSegment[]) => list.map((sg, j) => j === idx ? { ...sg, enabled: true } : sg);
+                  if (pendingSegments?.length) setPendingSegments(apply(pendingSegments)); else setSegments(apply(segments));
+                  const nxt = previewSegs[idx + 1];
+                  const v = videoRef.current;
+                  if (nxt && v) v.currentTime = nxt.start;
+                }}>{t('reviewPass')}</button>
+                <button className="btn" disabled={!cur} onClick={() => {
+                  if (!cur) return;
+                  const apply = (list: KeptSegment[]) => list.map((sg, j) => j === idx ? { ...sg, enabled: false } : sg);
+                  if (pendingSegments?.length) setPendingSegments(apply(pendingSegments)); else setSegments(apply(segments));
+                }}>{t('reviewFail')}</button>
+                <button className="btn" onClick={() => setReviewMode(false)}>{t('reviewExit')}</button>
+              </div>
+              <div className="row" style={{ flexWrap: 'wrap' }}>
+                {previewSegs.map((sg, j) => (
+                  <button key={j} className={`btn ${j === idx ? 'primary' : ''}`}
+                    style={!sg.enabled ? { opacity: 0.5, textDecoration: 'line-through' } : undefined}
+                    onClick={() => { const v = videoRef.current; if (v) { v.currentTime = sg.start; void v.play().catch(fail); } }}>
+                    {j + 1}. {fmt(sg.start)}–{fmt(sg.end)}</button>))}
+              </div>
+            </div>);
+        })()}
         <input
           type="range" min={0} max={Math.max(0.01, duration)} step={0.01} value={current}
           disabled={!videoUrl}
@@ -654,6 +753,14 @@ export default function App() {
               <button className={`btn ${abMode === 'original' ? 'primary' : ''}`} onClick={() => setAb('original')}>{t('denoiseABOriginal')}</button>
               <button className={`btn ${abMode === 'processed' ? 'primary' : ''}`} onClick={() => setAb('processed')}>{t('denoiseABProcessed')}</button>
             </div>
+            {samplesRef.current && (() => {
+              const st = measureNoiseStats(samplesRef.current.samples, samplesRef.current.sampleRate);
+              const dp = denoiseParams(denoiseDraft);
+              const after = Math.max(-90, st.noiseDb + 20 * Math.log10(Math.max(0.001, dp.gateFloorGain)) * 0.8);
+              return <p className="muted">{t('denoiseStats', {
+                noiseBefore: st.noiseDb.toFixed(1), noiseAfter: after.toFixed(1),
+                loud: st.loudDb.toFixed(1), mean: st.meanDb.toFixed(1) })}</p>;
+            })()}
             {isDirty(denoiseDraft, denoiseApplied)
               ? <p className="warn">{t('draftDirty')}</p>
               : denoiseApplied.enabled ? <p>{t('denoiseAppliedState')}</p> : null}
@@ -661,6 +768,35 @@ export default function App() {
               <button className="btn primary" onClick={applyDenoise} disabled={!videoUrl}>{t('denoiseApply')}</button>
               {denoiseApplied.enabled && <button className="btn" onClick={disableDenoise}>{t('denoiseOff')}</button>}
             </div>
+          </section>
+        )}
+
+        {tab === 'cut' && (
+          <section className="card">
+            <h2>{t('retakeTitle')}</h2>
+            <p className="muted">{t('retakeNote')}</p>
+            <div className="row">
+              <button className="btn" onClick={runRetakeDetect}>{t('retakeDetect')}</button>
+            </div>
+            {retakeRan && retakes.length === 0 && <p className="muted">
+              {cues.length ? t('retakeNone') : t('retakeNeedCues')}</p>}
+            <ul className="list">
+              {retakes.map(r => (
+                <li key={r.id}>
+                  <label className="check">
+                    <input type="checkbox" checked={retakeChecked.has(r.id)}
+                      onChange={e => setRetakeChecked(prev => {
+                        const next = new Set(prev);
+                        if (e.target.checked) next.add(r.id); else next.delete(r.id);
+                        return next;
+                      })} />
+                    <span>{fmt(r.start)}–{fmt(r.end)} · <s>{r.deleteText}</s> → {r.keepText}</span>
+                  </label>
+                </li>))}
+            </ul>
+            {retakes.length > 0 && (
+              <button className="btn primary" disabled={!retakeChecked.size} onClick={applyRetakes}>
+                {t('retakeApply', { n: retakeChecked.size })}</button>)}
           </section>
         )}
 

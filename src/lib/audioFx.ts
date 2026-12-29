@@ -122,7 +122,36 @@ export interface AudioChain {
   input: GainNode;
   output: GainNode;
   setSettings: (s: AudioFxSettings, normGainDb: number) => void;
+  /** Ramp output gain (preview jump fade / anti-click). */
+  setOutputGain: (gain: number, rampSec?: number) => void;
   dispose: () => void;
+}
+
+/** Noise/loudness stats from mono samples (50 ms windows). Pure.
+ *  noiseDb = 10th-percentile window (room noise), loudDb = 90th
+ *  percentile (speech peaks), meanDb = overall RMS. Used for the
+ *  denoise A/B before/after numbers in the panel. */
+export interface NoiseStats { noiseDb: number; loudDb: number; meanDb: number }
+export function measureNoiseStats(samples: Float32Array, sampleRate: number): NoiseStats {
+  if (!samples.length || sampleRate <= 0) return { noiseDb: -90, loudDb: -90, meanDb: -90 };
+  const win = Math.max(1, Math.floor(sampleRate * 0.05));
+  const levels: number[] = [];
+  let total = 0;
+  for (let i = 0; i < samples.length; i += win) {
+    const n = Math.min(win, samples.length - i);
+    let sum = 0;
+    for (let j = 0; j < n; j++) sum += samples[i + j] * samples[i + j];
+    total += sum;
+    const rms = Math.sqrt(sum / n);
+    levels.push(rms <= 0 ? -90 : Math.max(-90, 20 * Math.log10(rms)));
+  }
+  levels.sort((a, b) => a - b);
+  const pct = (q: number) => levels[Math.min(levels.length - 1, Math.floor(levels.length * q))];
+  const meanRms = Math.sqrt(total / samples.length);
+  return {
+    noiseDb: pct(0.1), loudDb: pct(0.9),
+    meanDb: meanRms <= 0 ? -90 : Math.max(-90, 20 * Math.log10(meanRms)),
+  };
 }
 /**
  * Build: input → highpass → hum notch → gate(gain, analyser-driven) →
@@ -156,9 +185,17 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     if (disposed) return;
     analyser.getFloatTimeDomainData(buf as Float32Array<ArrayBuffer>);
     const db = measureRmsDb(buf);
-    const open = db > params.gateThresholdDb;
-    const target = open ? 1 : params.gateFloorGain;
-    gate.gain.setTargetAtTime(target, ctx.currentTime, open ? 0.004 : 0.06);
+    // v0.7.5 downward expander, not just an on/off gate: the old gate was
+    // fully open whenever speech was present, so steady noise UNDER the
+    // voice passed untouched and A/B sounded identical (Maria's report).
+    // Now gain scales with level above the threshold: loud speech = 1,
+    // quiet speech/pauses are pulled down toward the floor, so room
+    // noise drops audibly even between syllables.
+    const over = db - params.gateThresholdDb;
+    const target = over >= 12 ? 1
+      : over <= 0 ? params.gateFloorGain
+      : params.gateFloorGain + (1 - params.gateFloorGain) * Math.pow(over / 12, 1.6);
+    gate.gain.setTargetAtTime(target, ctx.currentTime, over > 0 ? 0.004 : 0.06);
     raf = requestAnimationFrame(gateLoop);
   };
   gateLoop();
@@ -189,6 +226,12 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
   setSettings(initial, 0);
   return {
     input, output, setSettings,
+    setOutputGain: (gain: number, rampSec = 0.03) => {
+      try {
+        output.gain.cancelScheduledValues(ctx.currentTime);
+        output.gain.setTargetAtTime(Math.max(0, Math.min(1, gain)), ctx.currentTime, Math.max(0.005, rampSec / 3));
+      } catch { /* noop */ }
+    },
     dispose: () => { disposed = true; cancelAnimationFrame(raf); try { input.disconnect(); output.disconnect(); } catch { /* noop */ } },
   };
 }

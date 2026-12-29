@@ -30,7 +30,7 @@ export interface BatchRecipe {
   asrModel: string;                // local model or cloud model, per provider
   zoom: number;                    // 1 | 1.1 | 1.15 | 1.2
   resolution: BatchResolution;
-  format: 'webm';                  // browser export; MP4 pending desktop FFmpeg
+  format: 'mp4' | 'webm';          // v0.7.5: desktop FFmpeg MP4 (default) or browser WebM
   namingPattern: string;           // supports {name}
   qikou: QikouSettings;            // 气口 settings used when silenceMode === 'custom'
 }
@@ -53,7 +53,7 @@ export function defaultRecipe(partial?: Partial<BatchRecipe>): BatchRecipe {
     asrModel: 'whisper-1',
     zoom: 1,
     resolution: '720p',
-    format: 'webm',
+    format: 'mp4',
     namingPattern: DEFAULT_NAMING,
     qikou: defaultQikou(),
     ...partial,
@@ -95,7 +95,7 @@ export function coerceRecipe(raw: any): BatchRecipe {
     asrModel: typeof r.asrModel === 'string' && r.asrModel ? r.asrModel : 'whisper-1',
     zoom,
     resolution: oneOf<BatchResolution>(r.resolution, ['480p', '720p', '1080p'], '720p'),
-    format: 'webm',
+    format: oneOf(r.format, ['mp4', 'webm'] as const, 'mp4'),
     namingPattern: typeof r.namingPattern === 'string' && r.namingPattern.trim() ? r.namingPattern : DEFAULT_NAMING,
     qikou: coerceQikou(r.qikou),
   };

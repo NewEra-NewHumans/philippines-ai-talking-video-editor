@@ -385,3 +385,62 @@ export function applyAdaptive(base: QikouSettings, rec: QikouRecommendation): Qi
       ? rec.noiseSensitivity : base.noiseSensitivity,
   });
 }
+
+/**
+ * Rough pace estimate from audio energy alone (no transcript).
+ * Counts syllable-like energy onsets (20 ms windows rising >8 dB over
+ * the local floor while voiced) per voiced minute. This is a coarse
+ * fallback — accuracy is roughly ±30% and the UI must label it as an
+ * estimate; the ASR-based analyzeSpeech() is the real measurement.
+ */
+export interface EnergyPaceEstimate {
+  onsetsPerMin: number;   // syllable-like onsets per voiced minute
+  voicedRatio: number;    // 0..1 fraction of windows classified voiced
+  pauseCount: number;     // gaps >= 0.4 s between voiced runs
+  pauseMedianSec: number;
+  pace: Pace;
+}
+export function estimatePaceFromEnergy(samples: Float32Array, sampleRate: number): EnergyPaceEstimate {
+  const empty: EnergyPaceEstimate = { onsetsPerMin: 0, voicedRatio: 0, pauseCount: 0, pauseMedianSec: 0, pace: 'normal' };
+  if (!samples?.length || !finite(sampleRate) || sampleRate <= 0) return empty;
+  const win = Math.max(1, Math.floor(sampleRate * 0.02));
+  const levels: number[] = [];
+  for (let i = 0; i < samples.length; i += win) {
+    const n = Math.min(win, samples.length - i);
+    let sum = 0;
+    for (let j = 0; j < n; j++) sum += samples[i + j] * samples[i + j];
+    levels.push(rmsDb(sum, n));
+  }
+  if (levels.length < 50) return empty;
+  const floor = percentile(levels, 0.1);
+  const thresh = floor + 12;
+  const voiced = levels.map(l => l > thresh);
+  const voicedCount = voiced.filter(Boolean).length;
+  if (!voicedCount) return empty;
+  // Onsets: voiced window whose level jumped >=6 dB vs 60 ms earlier,
+  // at most one per 120 ms (syllables are rarely faster).
+  let onsets = 0; let lastOnset = -10;
+  for (let i = 3; i < levels.length; i++) {
+    if (voiced[i] && levels[i] - levels[i - 3] >= 6 && i - lastOnset >= 6) {
+      onsets++; lastOnset = i;
+    }
+  }
+  const voicedMin = (voicedCount * 0.02) / 60;
+  const onsetsPerMin = voicedMin > 0 ? onsets / voicedMin : 0;
+  // Pauses between voiced runs
+  const pauses: number[] = [];
+  let run = 0; let seenVoiced = false;
+  for (const v of voiced) {
+    if (v) { if (seenVoiced && run * 0.02 >= 0.4) pauses.push(run * 0.02); run = 0; seenVoiced = true; }
+    else if (seenVoiced) run++;
+  }
+  return {
+    onsetsPerMin: Math.round(onsetsPerMin),
+    voicedRatio: Math.round((voicedCount / levels.length) * 100) / 100,
+    pauseCount: pauses.length,
+    pauseMedianSec: Math.round(median(pauses) * 100) / 100,
+    // ~4.2 onsets/sec ≈ 150 wpm at ~1.7 syllables/word (Taglish average)
+    pace: onsetsPerMin > 0 && onsetsPerMin < 200 ? 'slow'
+      : onsetsPerMin > 290 ? 'fast' : 'normal',
+  };
+}

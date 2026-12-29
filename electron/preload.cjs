@@ -11,6 +11,13 @@ contextBridge.exposeInMainWorld('desktop', {
   showInFolder: (filePath) => ipcRenderer.invoke('show-in-folder', filePath),
   transcodePreview: (filePath) => ipcRenderer.invoke('transcode-preview', filePath),
   pickSavePath: (defaultName) => ipcRenderer.invoke('pick-save-path', defaultName),
+  // v0.7.5: batch MP4 output folder, hardware encoder probe, staged
+  // batch inputs (no-path files), denoise A/B preview render.
+  pickOutputFolder: () => ipcRenderer.invoke('pick-output-folder'),
+  ffmpegEncoders: () => ipcRenderer.invoke('ffmpeg-encoders'),
+  stageBatchInput: (payload) => ipcRenderer.invoke('stage-batch-input', payload),
+  deleteStagedInput: (filePath) => ipcRenderer.invoke('delete-staged-input', filePath),
+  denoisePreview: (payload) => ipcRenderer.invoke('denoise-preview', payload),
   // Electron 32+ removed File.path; webUtils is the supported way to get a real path.
   getPathForFile: (file) => { try { return webUtils.getPathForFile(file); } catch { return ''; } },
   asrCheck: () => ipcRenderer.invoke('asr-check'),

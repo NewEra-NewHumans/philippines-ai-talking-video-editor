@@ -17,11 +17,31 @@ import { buildDenoiseFilterChain, type AudioFxSettings } from './audioFx';
  * removal, stickers, B-roll inserts, keyframe zoom, filters/beauty,
  * transitions, BGM sidechain ducking.
  */
-export type ExportResolution = '720p' | '1080p' | '1440p';
+export type ExportResolution = '480p' | '720p' | '1080p' | '1440p';
+/** v0.7.5 fast export: hardware encoder when the desktop probe finds one. */
+export type VideoEncoder = 'libx264' | 'h264_nvenc' | 'h264_qsv' | 'h264_videotoolbox';
+export const ENCODER_LABEL: Record<VideoEncoder, string> = {
+  libx264: 'CPU (libx264 veryfast)', h264_nvenc: 'NVIDIA NVENC',
+  h264_qsv: 'Intel Quick Sync', h264_videotoolbox: 'Apple VideoToolbox',
+};
+/** Encoder argument tail. Pure. CPU uses veryfast (was medium in ≤0.7.4). */
+export function encoderArgs(enc: VideoEncoder): string[] {
+  switch (enc) {
+    case 'h264_nvenc': return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '19', '-b:v', '0'];
+    case 'h264_qsv': return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '19'];
+    case 'h264_videotoolbox': return ['-c:v', 'h264_videotoolbox', '-q:v', '65'];
+    default: return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19'];
+  }
+}
+/** Estimated seconds remaining from elapsed + percent. Pure. */
+export function estimateEtaSec(elapsedSec: number, pct: number): number | null {
+  if (!(elapsedSec > 0) || pct <= 1 || pct >= 100) return pct >= 100 ? 0 : null;
+  return Math.max(0, elapsedSec * (100 - pct) / pct);
+}
 export const EXPORT_SIZES: Record<Aspect, Record<ExportResolution, [number, number]>> = {
-  '9:16': { '720p': [720, 1280], '1080p': [1080, 1920], '1440p': [1440, 2560] },
-  '16:9': { '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440] },
-  '1:1': { '720p': [720, 720], '1080p': [1080, 1080], '1440p': [1440, 1440] },
+  '9:16': { '480p': [480, 854], '720p': [720, 1280], '1080p': [1080, 1920], '1440p': [1440, 2560] },
+  '16:9': { '480p': [854, 480], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440] },
+  '1:1': { '480p': [480, 480], '720p': [720, 720], '1080p': [1080, 1080], '1440p': [1440, 1440] },
 };
 
 export interface ExportPlacement {
@@ -44,6 +64,14 @@ export interface Mp4ExportOptions {
   extraInputs: { path: string; loop: boolean }[];
   totalSec: number;
   output: string;
+  /** v0.7.5: probed hardware encoder (default CPU veryfast). */
+  encoder?: VideoEncoder;
+  /** Source dimensions — enables scale-skip and the stream-copy fast path. */
+  sourceW?: number; sourceH?: number; sourceDuration?: number;
+  /** Center zoom 1..1.6 (batch recipe); applied as scale+crop. */
+  zoom?: number;
+  /** Per-clip audio fade at joins, ms (default 30, 0 = hard splice). */
+  crossfadeMs?: number;
 }
 
 /**
@@ -68,15 +96,48 @@ export function buildMp4ExportCommand(o: Mp4ExportOptions): string[] {
   const clips = o.clips.length ? o.clips
     : [{ id: 'all', name: '', in: 0, out: o.totalSec, transition: 'None', transitionDur: 0 }];
   const [w, h] = EXPORT_SIZES[o.aspect][o.resolution];
+  /* Stream-copy fast path: nothing to change (single full-length clip,
+     no burned subtitles/titles, no denoise, no BGM, no zoom, source
+     already exactly the target size) — remux instead of re-encoding.
+     This is the single biggest export speedup and is lossless. */
+  const zoom = Math.min(1.6, Math.max(1, o.zoom ?? 1));
+  if (clips.length === 1 && clips[0].in <= 0.01
+    && o.sourceDuration && clips[0].out >= o.sourceDuration - 0.05
+    && !o.assToken && !o.audioFx.enabled && !o.placements.length
+    && zoom === 1 && o.sourceW === w && o.sourceH === h) {
+    return ['ffmpeg', '-y', '-i', o.input, '-map', '0:v:0', '-map', '0:a:0?',
+      '-c', 'copy', '-movflags', '+faststart', o.output];
+  }
   const parts: string[] = [];
   const labels: string[] = [];
   clips.forEach((c, i) => {
     parts.push(`[0:v]trim=start=${f3(c.in)}:end=${f3(c.out)},setpts=PTS-STARTPTS[v${i}]`);
-    parts.push(`[0:a]atrim=start=${f3(c.in)}:end=${f3(c.out)},asetpts=PTS-STARTPTS[a${i}]`);
+    // 30 ms raised fades at every join: hard splices click / 卡顿 (v0.7.5).
+    const fadeSec = Math.min(0.04, Math.max(0, (o.crossfadeMs ?? 30) / 1000));
+    const clipDur = Math.max(0.05, c.out - c.in);
+    let achain = `[0:a]atrim=start=${f3(c.in)}:end=${f3(c.out)},asetpts=PTS-STARTPTS`;
+    if (fadeSec > 0 && clipDur > fadeSec * 3) {
+      if (i > 0) achain += `,afade=t=in:st=0:d=${f3(fadeSec)}`;
+      if (i < clips.length - 1) achain += `,afade=t=out:st=${f3(clipDur - fadeSec)}:d=${f3(fadeSec)}`;
+    }
+    parts.push(`${achain}[a${i}]`);
     labels.push(`[v${i}][a${i}]`);
   });
   parts.push(`${labels.join('')}concat=n=${clips.length}:v=1:a=1[vcat][acat]`);
-  let vchain = `[vcat]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30`;
+  // Skip scale/pad entirely when the source is already the target size
+  // (no pointless resampling); same-aspect sources scale without pad.
+  let vchain: string;
+  if (o.sourceW === w && o.sourceH === h && zoom === 1) {
+    vchain = '[vcat]setsar=1,fps=30';
+  } else if (zoom > 1) {
+    const zw = Math.round(w * zoom / 2) * 2, zh = Math.round(h * zoom / 2) * 2;
+    vchain = `[vcat]scale=${zw}:${zh}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,fps=30`;
+  } else if (o.sourceW && o.sourceH
+    && Math.abs(o.sourceW / o.sourceH - w / h) < 0.01) {
+    vchain = `[vcat]scale=${w}:${h},setsar=1,fps=30`;
+  } else {
+    vchain = `[vcat]scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30`;
+  }
   if (o.assToken) vchain += `,subtitles='${escapeFilterPath(o.assToken)}'`;
   vchain += '[vout]';
   parts.push(vchain);
@@ -112,7 +173,7 @@ export function buildMp4ExportCommand(o: Mp4ExportOptions): string[] {
   args.push(
     '-filter_complex', parts.join(';'),
     '-map', '[vout]', '-map', '[aout]',
-    '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
+    ...encoderArgs(o.encoder ?? 'libx264'), '-pix_fmt', 'yuv420p',
     '-c:a', 'aac', '-b:a', '192k', '-ar', '48000',
     '-movflags', '+faststart',
     '-t', f3(o.totalSec),

@@ -10,6 +10,7 @@
  * shift earlier, as ONE undoable action.
  */
 import { detectSilence, type Segment, type SilenceParams } from './silence';
+import { snapBoundariesToValley } from './cutSmooth';
 import type { Clip, Cue } from './types';
 import { uid } from './types';
 
@@ -166,7 +167,7 @@ export const QIKOU_PRESETS: Record<string, Partial<QikouSettings>> = {
  * threshold, optionally merged with subtitle-gap cuts. Pure (samples in).
  */
 export function analyzeQikou(samples: Float32Array, sampleRate: number,
-  q: QikouSettings, cues: Cue[] = []): QikouAnalysis {
+  q: QikouSettings, cues: Cue[] = [], words?: { word: string; start: number; end: number }[]): QikouAnalysis {
   const duration = samples.length / sampleRate;
   const noiseFloorDb = estimateNoiseFloorDb(samples, sampleRate);
   const params = effectiveSilenceParams(q, noiseFloorDb);
@@ -186,7 +187,12 @@ export function analyzeQikou(samples: Float32Array, sampleRate: number,
   if (cur < duration) kept.push({ start: cur, end: duration });
   const minClipSec = q.davinciEnabled && q.minClipFrames !== null
     ? framesToSec(q.minClipFrames, q.fps) : 0.05;
-  const keptFiltered = kept.filter(k => k.end - k.start >= Math.max(0.05, minClipSec));
+  const keptRaw = kept.filter(k => k.end - k.start >= Math.max(0.05, minClipSec));
+  // v0.7.5: snap cut points to energy valleys / word edges so joins do
+  // not land mid-breath or mid-word （卡顿不连贯）.
+  const cueWords = words?.length ? words : cues.flatMap(c => c.words || []);
+  const keptFiltered = snapBoundariesToValley(keptRaw, samples, sampleRate,
+    { words: cueWords.length ? cueWords : undefined });
   const keptDur = keptFiltered.reduce((a, k) => a + k.end - k.start, 0);
   const savedSec = Math.max(0, duration - keptDur);
   return {

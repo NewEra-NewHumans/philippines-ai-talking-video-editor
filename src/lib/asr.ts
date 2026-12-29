@@ -211,10 +211,18 @@ export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
 export interface DesktopBridge {
   isElectron: boolean;
   ffmpegExport?: (args: string[]) => Promise<any>;
-  ffmpegExportJob?: (job: { args: string[]; durationSec?: number;
+  ffmpegExportJob?: (job: { args: string[]; durationSec?: number; jobId?: string;
+    uniqueOutput?: boolean;
     tempFiles?: { token: string; ext: string; content?: string; contentBase64?: string }[] }) =>
     Promise<{ ok: boolean; output?: string; error?: string }>;
-  onFfmpegProgress?: (cb: (p: { pct: number }) => void) => void;
+  onFfmpegProgress?: (cb: (p: { pct: number; jobId?: string }) => void) => (() => void) | void;
+  pickOutputFolder?: () => Promise<string | null>;
+  ffmpegEncoders?: () => Promise<{ available: string[]; preferred: string; cpu: string; platform: string }>;
+  stageBatchInput?: (payload: { ext: string; data: Uint8Array }) =>
+    Promise<{ ok: boolean; path?: string; staged?: boolean; error?: string }>;
+  deleteStagedInput?: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  denoisePreview?: (payload: { filePath: string; startSec: number; durationSec: number; chain: string }) =>
+    Promise<{ ok: boolean; url?: string; path?: string; startSec?: number; durationSec?: number; error?: string }>;
   showInFolder?: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   transcodePreview?: (filePath: string) => Promise<{ ok: boolean; url?: string; error?: string }>;
   pickSavePath?: (defaultName?: string) => Promise<string | null>;

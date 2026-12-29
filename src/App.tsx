@@ -5,7 +5,10 @@ import { detectSilence, waveformPeaks, PRESETS, type Segment, type SilenceParams
 import { parseSrt, cuesToSrt } from './lib/srt';
 import { generateDynamicZoom } from './lib/zoom';
 import { heuristicCategory } from './lib/ffmpeg';
-import { buildMp4ExportCommand, buildAssSubtitles, EXPORT_SIZES, type ExportResolution } from './lib/exportMp4';
+import { buildMp4ExportCommand, buildAssSubtitles, EXPORT_SIZES, ENCODER_LABEL, estimateEtaSec, type ExportResolution, type VideoEncoder } from './lib/exportMp4';
+import { detectRetakes, wordsFromCuesForRetake, keptAfterRetakes, type RetakeCandidate } from './lib/retake';
+import { REVIEW_SPEEDS, buildReviewSegments, reviewIndexAt, nextKeptStart, setVerdict, reviewSummary, keptFromRemoved, type ReviewSegment, type Verdict } from './lib/review';
+import { snapBoundariesToValley } from './lib/cutSmooth';
 import { classifyDrop, isDirty, isEditableTarget, isDeleteKey, removePlacement } from './lib/editing';
 import {
   LANGUAGE_MODES, LOCAL_MODELS, languageMode, defaultAsrSettings, encodeWav16k,
@@ -42,6 +45,7 @@ import { sanitizeEditable } from './lib/projectImport';
 import { newStallState, stallTick, type StallState } from './lib/playback';
 import {
   defaultAudioFx, coerceAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
+  buildDenoiseFilterChain, measureNoiseStats, denoiseParams, type NoiseStats,
   type AudioFxSettings, type AudioChain,
 } from './lib/audioFx';
 import {
@@ -56,7 +60,7 @@ import {
   type ImageGenSettings,
 } from './lib/viral';
 import { BGM_MOODS, validateBgmFile, saveUserBgm, listUserBgm, deleteUserBgm, updateUserBgm, makeBgmPlacement, bgmGainAt, type UserBgmMeta } from './lib/bgm';
-import { analyzeSpeech, analyzeTone, recommendQikou, applyAdaptive, type SpeechAnalysis, type ToneAnalysis, type QikouRecommendation } from './lib/adaptive';
+import { analyzeSpeech, analyzeTone, recommendQikou, applyAdaptive, estimatePaceFromEnergy, type SpeechAnalysis, type ToneAnalysis, type QikouRecommendation, type EnergyPaceEstimate } from './lib/adaptive';
 import { auditCues, fixCues, speechOnsets, estimateOffset, applyOffset, type AuditResult } from './lib/align';
 import { TITLE_TYPES, TITLE_STYLES, TITLE_LIBRARY, searchTitles, generateTitlesFromText, splitTitleLines, titleTokens, drawTitle, titleCategoryLabel, type TitleCandidate } from './lib/titles';
 import {
@@ -141,7 +145,53 @@ export default function App() {
   const [userBgm, setUserBgm] = useState<{ meta: UserBgmMeta; url: string }[]>([]);
   const [auditionId, setAuditionId] = useState('');
   const auditionRef = useRef<HTMLAudioElement | null>(null);
-  const [adaptive, setAdaptive] = useState<{ speech: SpeechAnalysis; tone: ToneAnalysis; rec: QikouRecommendation } | null>(null);
+  const [adaptive, setAdaptive] = useState<{ speech: SpeechAnalysis; tone: ToneAnalysis; rec: QikouRecommendation; energy?: EnergyPaceEstimate | null } | null>(null);
+  // v0.7.5 preview speed / cut preview / review （审片） / retake
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [previewCut, setPreviewCut] = useState(true);
+  const [reviewMode, setReviewMode] = useState(false);
+  const [reviewSegs, setReviewSegs] = useState<ReviewSegment[]>([]);
+  const [reviewBatchId, setReviewBatchId] = useState('');
+  const [retakes, setRetakes] = useState<RetakeCandidate[]>([]);
+  const [retakeChecked, setRetakeChecked] = useState<Set<string>>(new Set());
+  const [retakeInterpolated, setRetakeInterpolated] = useState(false);
+  const [retakeRan, setRetakeRan] = useState(false);
+  const [encoderInfo, setEncoderInfo] = useState<{ preferred: VideoEncoder; available: string[] } | null>(null);
+  const [mp4Eta, setMp4Eta] = useState<number | null>(null);
+  const mp4StartRef = useRef(0);
+  const qikouSilenceRef = useRef<Segment[]>([]);
+  const denoisePreviewRef = useRef<{ url: string; start: number; end: number; active: boolean } | null>(null);
+  const denoiseAudioRef = useRef<HTMLAudioElement | null>(null);
+  const fadeTimerRef = useRef<number | undefined>(undefined);
+  /** Anti-click fade around a preview jump (v0.7.5): dip volume for
+   *  ~60 ms across the splice instead of stepping between samples. */
+  function fadeJump() {
+    const v = videoRef.current; if (!v) return;
+    const target = volume;
+    v.volume = Math.min(v.volume, target * 0.05);
+    audioChainRef.current?.setOutputGain(0.05, 0.03);
+    const a = denoiseAudioRef.current;
+    if (a && denoisePreviewRef.current?.active) a.volume = target * 0.05;
+    window.clearTimeout(fadeTimerRef.current);
+    fadeTimerRef.current = window.setTimeout(() => {
+      if (videoRef.current) videoRef.current.volume = target;
+      audioChainRef.current?.setOutputGain(1, 0.04);
+      if (denoiseAudioRef.current) denoiseAudioRef.current.volume = target;
+    }, 70);
+  }
+  function setRate(r: number) {
+    setPlaybackRate(r);
+    const v = videoRef.current;
+    if (v) { v.playbackRate = r; (v as any).preservesPitch = true; }
+    const a = denoiseAudioRef.current;
+    if (a) { a.playbackRate = r; (a as any).preservesPitch = true; }
+  }
+  /** Source-time ranges preview/review must skip: draft 气口 cuts +
+   *  ticked retake candidates (not yet applied). */
+  function previewRemovedRanges(): Segment[] {
+    return [...qikouSilenceRef.current,
+      ...retakes.filter(r => retakeChecked.has(r.id)).map(r => ({ start: r.start, end: r.end }))];
+  }
   const [alignAudit, setAlignAudit] = useState<(AuditResult & { offsetSec: number; confidence: number }) | null>(null);
   const [titleCands, setTitleCands] = useState<TitleCandidate[]>([]);
   const [titleQuery, setTitleQuery] = useState('');
@@ -363,7 +413,14 @@ export default function App() {
   }, []);
   useEffect(() => {
     desktop?.onUpdateProgress?.((p: any) => setUpdatePct(p.pct));
-    desktop?.onFfmpegProgress?.((p: any) => setMp4Pct(p.pct));
+    desktop?.onFfmpegProgress?.((p: any) => {
+      if (p.jobId && p.jobId !== 'single-mp4') return;
+      setMp4Pct(p.pct);
+      setMp4Eta(estimateEtaSec((Date.now() - mp4StartRef.current) / 1000, p.pct));
+    });
+    desktop?.ffmpegEncoders?.().then((r: any) => {
+      if (r?.preferred) setEncoderInfo({ preferred: r.preferred, available: r.available || [] });
+    }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const updateBanner = shouldShowUpdateBannerV2(updateResult) ? (
@@ -550,7 +607,21 @@ export default function App() {
    *  while the element is actually paused/frozen (v0.6.0 bug). */
   async function safePlay(): Promise<boolean> {
     const v = videoRef.current; if (!v) return false;
-    v.muted = false; v.volume = volume;
+    v.playbackRate = playbackRate; (v as any).preservesPitch = true;
+    // v0.7.5 root-cause fix: applied/draft denoise must enter the graph
+    // on play, not only when a slider is touched — otherwise A/B and
+    // applied denoise silently play the original.
+    ensureAudioGraph();
+    const dp = denoisePreviewRef.current;
+    if (dp?.active) {
+      v.muted = true;
+      const a = denoiseAudioRef.current;
+      if (a) {
+        a.playbackRate = playbackRate;
+        const off = v.currentTime - dp.start;
+        if (off >= 0 && off < dp.end - dp.start) { a.currentTime = off; a.play().catch(() => {}); }
+      }
+    } else { v.muted = false; v.volume = volume; }
     if (audioCtxRef.current?.state === 'suspended') audioCtxRef.current.resume().catch(() => {});
     try {
       await v.play();
@@ -565,7 +636,7 @@ export default function App() {
   }
   function togglePlay() {
     const v = videoRef.current; if (!v) return;
-    if (playing && !v.paused) { v.pause(); setPlaying(false); }
+    if (playing && !v.paused) { v.pause(); denoiseAudioRef.current?.pause(); setPlaying(false); }
     else { if (playhead >= total - 0.05) seek(0); void safePlay(); }
   }
   // Watchdog: if UI says playing but the media clock is frozen (codec stall,
@@ -612,10 +683,31 @@ export default function App() {
   }
   function onTimeUpdate() {
     const v = videoRef.current; if (!v || !ed.clips.length) return;
-    if (!skipRemoved) { setPlayhead(Math.min(total, v.currentTime)); return; }
+    // Denoise preview audio follows the video clock (drift-corrected).
+    const dp = denoisePreviewRef.current;
+    if (dp?.active && denoiseAudioRef.current && !v.paused) {
+      const a = denoiseAudioRef.current;
+      const off = v.currentTime - dp.start;
+      if (off < 0 || off >= dp.end - dp.start) { a.pause(); }
+      else {
+        if (Math.abs(a.currentTime - off) > 0.35) a.currentTime = off;
+        if (a.paused) a.play().catch(() => {});
+      }
+    }
+    // v0.7.5 preview-cut / review: skip draft-removed ranges with a fade.
+    if ((previewCut || reviewMode) && !v.paused) {
+      const removed = previewRemovedRanges();
+      const hit = removed.find(r => v.currentTime >= r.start + 0.02 && v.currentTime < r.end - 0.02);
+      if (hit) { fadeJump(); v.currentTime = hit.end; return; }
+      if (reviewMode && reviewSegs.length) {
+        const nxt = nextKeptStart(reviewSegs, v.currentTime);
+        if (nxt !== null && nxt - v.currentTime > 0.05) { fadeJump(); v.currentTime = nxt; return; }
+      }
+    }
+    if (!skipRemoved && !reviewMode) { setPlayhead(Math.min(total, v.currentTime)); return; }
     let idx = clipIdxRef.current; const clip = ed.clips[idx]; if (!clip) return;
     if (v.currentTime >= clip.out - 0.03) {
-      if (idx + 1 < ed.clips.length) { clipIdxRef.current = idx + 1; v.currentTime = ed.clips[idx + 1].in; }
+      if (idx + 1 < ed.clips.length) { fadeJump(); clipIdxRef.current = idx + 1; v.currentTime = ed.clips[idx + 1].in; }
       else { v.pause(); setPlaying(false); setPlayhead(total); return; }
     } else if (v.currentTime < clip.in - 0.5) { /* external seek */ const m = timelineToSource(playhead); clipIdxRef.current = m.idx; }
     idx = clipIdxRef.current; const c2 = ed.clips[idx];
@@ -786,8 +878,8 @@ export default function App() {
       cues: cues.length, low }));
   }
 
-  async function runTranscription() {
-    if (!fileRef.current) { setNotice(t('importThenTranscribe')); return; }
+  async function runTranscription(): Promise<Transcript | null> {
+    if (!fileRef.current) { setNotice(t('importThenTranscribe')); return null; }
     const mode = languageMode(asr.languageMode);
     const jobId = uid(); asrJobIdRef.current = jobId;
     setAsrJob({ running: true, stage: t('extractingAudio'), pct: 5, startedAt: Date.now(), error: '' });
@@ -804,6 +896,8 @@ export default function App() {
           onStage: (stage, pct) => setAsrJob(j => ({ ...j, stage, pct })),
         });
         finishTranscript(t);
+        setAsrJob(j => ({ ...j, running: false, stage: 'Done', pct: 100 }));
+        return t;
       } else {
         if (!desktop?.asrTranscribe) throw new Error(t('localNeedsDesktop'));
         const filePath = desktop.getPathForFile?.(fileRef.current) || '';
@@ -837,12 +931,14 @@ export default function App() {
         });
         if (!r.ok || !r.transcript) throw new Error(r.error ? localizeError(t, lang, r.error) : t('localTranscribeFailed'));
         finishTranscript(r.transcript);
+        setAsrJob(j => ({ ...j, running: false, stage: t('stageDone'), pct: 100 }));
+        return r.transcript as Transcript;
       }
-      setAsrJob(j => ({ ...j, running: false, stage: t('stageDone'), pct: 100 }));
     } catch (e: any) {
       const cancelled = e?.name === 'AbortError';
       setAsrJob(j => ({ ...j, running: false, stage: cancelled ? t('stageCancelled') : t('stageFailed'),
         error: cancelled ? '' : localizeError(t, lang, String(e?.message || e)) }));
+      return null;
     }
   }
   function cancelTranscription() {
@@ -929,18 +1025,27 @@ export default function App() {
           keywords: p.keywords ?? x.keywords, favorite: p.favorite ?? x.favorite } : x));
   }
 
-  /* ---- v0.7 adaptive pause ---- */
+  /* ---- v0.7 adaptive pause (v0.7.5: auto-ASR first, full result) ---- */
   async function runAdaptive() {
     if (!fileRef.current) { setNotice(t('importVideoFirst')); return; }
     setBusy(t('qikouAnalyzing'));
     try {
-      const { samples, sampleRate } = await decodeAudio(fileRef.current);
-      const words = transcript?.words?.length ? transcript.words
+      let words = transcript?.words?.length ? transcript.words
         : ed.cues.flatMap(c => c.words || []);
+      if (!words.length) {
+        // No subtitles: one-click ASR (word timings) then measure.
+        // Cloud only runs if the user already opted in (provider choice
+        // is theirs); local needs the desktop app + a downloaded model.
+        setNotice(t('adaptiveAutoAsr'));
+        const tr = await runTranscription();
+        if (tr?.words?.length) words = tr.words;
+      }
+      const { samples, sampleRate } = await decodeAudio(fileRef.current);
       const speech = analyzeSpeech(words);
       const tone = analyzeTone(samples, sampleRate, words);
       const rec = recommendQikou(speech, tone);
-      setAdaptive({ speech, tone, rec });
+      const energy = words.length ? null : estimatePaceFromEnergy(samples, sampleRate);
+      setAdaptive({ speech, tone, rec, energy });
       if (!words.length) setNotice(t('adaptiveNeedWords'));
     } catch { setNotice(t('analysisFailed')); }
     setBusy('');
@@ -949,6 +1054,97 @@ export default function App() {
     if (!adaptive) return;
     setQikou(applyAdaptive(qikouDraft, adaptive.rec));
     setNotice(`${t('adaptiveApplied')} ${t('draftDirty')}`);
+  }
+  const adaptiveReasonText = (codes: string[]) => codes.map(c =>
+    c === 'fast-pace' ? t('reasonFastPace') : c === 'slow-pace' ? t('reasonSlowPace')
+    : c === 'strong-tone' ? t('reasonStrongTone') : c === 'soft-tone' ? t('reasonSoftTone')
+    : c === 'long-sentence-pauses' ? t('reasonLongPauses')
+    : c === 'no-speech-data' ? t('reasonNoData') : t('reasonNormalPace')).join('；');
+
+  /* ---- v0.7.5 retake removal ---- */
+  function runRetakeDetect() {
+    const fromTranscript = transcript?.words?.length ? transcript.words : null;
+    if (!fromTranscript && !ed.cues.length) {
+      setRetakes([]); setRetakeRan(true);
+      setNotice(t('retakeNeedAsr'));
+      return;
+    }
+    const { words, interpolated } = fromTranscript
+      ? { words: fromTranscript, interpolated: false }
+      : wordsFromCuesForRetake(ed.cuesTimeline
+          ? ed.cues.map(c => ({ ...c,
+              start: timelineToSource(c.start).src, end: timelineToSource(c.end).src,
+              words: c.words?.map(w => ({ ...w, start: timelineToSource(w.start).src, end: timelineToSource(w.end).src })) }))
+          : ed.cues);
+    const found = detectRetakes(words);
+    setRetakes(found);
+    setRetakeChecked(new Set(found.map(f => f.id)));
+    setRetakeInterpolated(interpolated);
+    setRetakeRan(true);
+    setNotice(found.length ? t('retakeFound', { n: found.length }) : t('retakeNone'));
+  }
+  function applyRetakes() {
+    const chosen = retakes.filter(r => retakeChecked.has(r.id));
+    if (!chosen.length || !source) return;
+    const kept = keptAfterRetakes(chosen, source.duration);
+    const next = rippleClips(ed.clips, kept);
+    if (!next.length) return;
+    commit({ ...ed, ...rippleAll(kept, next) });
+    setRetakes([]); setRetakeChecked(new Set()); setRetakeRan(false);
+    seek(0);
+    setNotice(t('retakeApplied', { n: chosen.length }));
+  }
+  const retakeKindLabel = (k: RetakeCandidate['kind']) =>
+    k === 'duplicate-sentence' ? t('retakeKindDuplicate')
+    : k === 'restart' ? t('retakeKindRestart')
+    : k === 'start-repeat' ? t('retakeKindStart') : t('retakeKindOverlap');
+
+  /* ---- v0.7.5 review （审片） ---- */
+  function enterReview(batchId = '') {
+    if (!source) { setNotice(t('importVideoFirst')); return; }
+    // Review the cut result: applied clips minus draft-removed ranges.
+    const removed = previewRemovedRanges();
+    const clipRanges = ed.clips.map(c => ({ start: c.in, end: c.out }));
+    const kept: Segment[] = [];
+    for (const cr of clipRanges) {
+      let parts = [cr];
+      for (const r of removed) {
+        parts = parts.flatMap(part => {
+          if (r.end <= part.start || r.start >= part.end) return [part];
+          const out: Segment[] = [];
+          if (r.start > part.start + 0.03) out.push({ start: part.start, end: r.start });
+          if (r.end < part.end - 0.03) out.push({ start: r.end, end: part.end });
+          return out;
+        });
+      }
+      kept.push(...parts);
+    }
+    setReviewSegs(buildReviewSegments(kept.length ? kept : clipRanges));
+    setReviewBatchId(batchId);
+    setReviewMode(true);
+    setPreviewCut(true);
+    seek(0);
+    void safePlay();
+  }
+  function exitReview() {
+    setReviewMode(false);
+    setReviewBatchId('');
+  }
+  function reviewVerdict(v: Verdict) {
+    const idx = reviewIndexAt(reviewSegs, sourceTime);
+    if (idx < 0) return;
+    setReviewSegs(segs => setVerdict(segs, reviewSegs[idx].index, v));
+    if (v === 'fail') {
+      // Jump back to editing at this segment so it can be adjusted.
+      setReviewMode(false);
+      setRightTab('Silence');
+      const tl = sourceToTimeline(reviewSegs[idx].start);
+      if (tl !== null) seek(tl);
+      setNotice(t('reviewFixSegment'));
+    } else if (v === 'pass') {
+      const next = reviewSegs[idx + 1];
+      if (next && videoRef.current) { fadeJump(); videoRef.current.currentTime = next.start; }
+    }
   }
 
   /* ---- v0.7 subtitle alignment ---- */
@@ -1207,7 +1403,7 @@ export default function App() {
     if (!sourcePath) { setNotice(t('exportNeedSourcePath')); return; }
     const picked = desktop.pickSavePath ? await desktop.pickSavePath(`${projectName || 'output'}.mp4`) : null;
     if (!picked) return; // user cancelled
-    setMp4Busy(true); setMp4Pct(0); setMp4Path('');
+    setMp4Busy(true); setMp4Pct(0); setMp4Path(''); setMp4Eta(null); mp4StartRef.current = Date.now();
     try {
       const timelineCues = ed.cuesTimeline ? ed.cues : cuesSourceToTimeline(ed.cues, ed.clips);
       const tempFiles: { token: string; ext: string; content?: string; contentBase64?: string }[] = [];
@@ -1244,15 +1440,31 @@ export default function App() {
           extraInputs.push({ path: token, loop: !!pl.loop || snd.category === 'bgm' });
         } catch { skipped.push(pl.name); }
       }
-      const args = buildMp4ExportCommand({
+      const enc: VideoEncoder = encoderInfo?.preferred || 'libx264';
+      const buildArgs = (encoder: VideoEncoder) => buildMp4ExportCommand({
         input: sourcePath, clips: ed.clips, aspect: ed.aspect, resolution: exportRes,
         assToken, audioFx: ed.audioFx, extraInputs, placements,
-        totalSec: total, output: picked,
+        totalSec: total, output: picked, encoder,
+        sourceW: source.w, sourceH: source.h, sourceDuration: source.duration,
       });
-      const r = await desktop.ffmpegExportJob({ args, durationSec: total, tempFiles });
+      let r = await desktop.ffmpegExportJob({
+        args: buildArgs(enc), durationSec: total, tempFiles, jobId: 'single-mp4',
+      });
+      let usedEnc: VideoEncoder = enc;
+      let fellBack = false;
+      if (!r.ok && enc !== 'libx264') {
+        // Hardware encoder probed OK but failed on this file/driver:
+        // retry once on the fast CPU encoder and say so.
+        fellBack = true; usedEnc = 'libx264'; setMp4Pct(0); mp4StartRef.current = Date.now();
+        r = await desktop.ffmpegExportJob({
+          args: buildArgs('libx264'), durationSec: total, tempFiles, jobId: 'single-mp4',
+        });
+      }
       if (r.ok) {
-        setMp4Path(picked); setMp4Pct(100);
-        setNotice(t('exportMp4Done', { path: picked })
+        setMp4Path(r.output || picked); setMp4Pct(100); setMp4Eta(0);
+        setNotice(t('exportMp4Done', { path: r.output || picked })
+          + ` ${t('exportEncoderUsed', { enc: ENCODER_LABEL[usedEnc] })}`
+          + (fellBack ? ` ${t('exportHwFallback')}` : '')
           + (skipped.length ? ` ${t('exportSkippedSounds', { names: skipped.join(', ') })}` : ''));
       } else {
         setNotice(t('exportMp4Failed', { msg: r.error || '' }));
@@ -1290,7 +1502,7 @@ export default function App() {
     }
     const { samples, sampleRate } = qikouDecodeCache.current;
     const cuesForGaps = edRef.current.cuesTimeline ? [] : edRef.current.cues;
-    return analyzeQikou(samples, sampleRate, settings, cuesForGaps);
+    return analyzeQikou(samples, sampleRate, settings, cuesForGaps, transcript?.words?.length ? transcript.words : undefined);
   }
   // Live preview: recompute (debounced) whenever the draft changes.
   useEffect(() => {
@@ -1335,6 +1547,7 @@ export default function App() {
     seek(0);
     setNotice(t('cutsAppliedSummary', { n: r.silence.length, sec: r.savedSec.toFixed(1), dur: fmt(r.keptSec) }));
   }
+  qikouSilenceRef.current = qikouAnalysis?.silence || [];
   const qikouPrev = qikouPreview(qikouAnalysis);
   const qikouPreviewBox = (
     <div className="draft-box">
@@ -1619,6 +1832,8 @@ export default function App() {
   const [normGainDb, setNormGainDb] = useState(0);
   const [audioDraft, setAudioDraft] = useState<AudioFxSettings>(() => ed.audioFx);
   const [abMode, setAbMode] = useState<'original' | 'processed'>('processed');
+  const [denoiseStats, setDenoiseStats] = useState<{ before: NoiseStats; after: NoiseStats; measured: boolean } | null>(null);
+  const [denoiseRendering, setDenoiseRendering] = useState(false);
   const abModeRef = useRef(abMode); abModeRef.current = abMode;
   const audioDraftRef = useRef(audioDraft); audioDraftRef.current = audioDraft;
   const audioDirty = isDirty(audioDraft, ed.audioFx);
@@ -1655,12 +1870,101 @@ export default function App() {
     const next = { ...audioDraftRef.current, ...p };
     audioDraftRef.current = next;
     setAudioDraft(next);
+    if (denoisePreviewRef.current) {
+      denoisePreviewRef.current = null;
+      denoiseAudioRef.current?.pause();
+      setDenoiseStats(null);
+      const v = videoRef.current; if (v) { v.muted = false; v.volume = volume; }
+    }
     if (source) ensureAudioGraph();
   }
   function setAb(mode: 'original' | 'processed') {
     abModeRef.current = mode;
     setAbMode(mode);
+    const dp = denoisePreviewRef.current;
+    if (dp) dp.active = mode === 'processed';
+    const v = videoRef.current;
+    if (mode === 'original') {
+      denoiseAudioRef.current?.pause();
+      if (v) { v.muted = false; v.volume = volume; }
+    } else if (dp && v && !v.paused) {
+      v.muted = true;
+      const a = denoiseAudioRef.current;
+      if (a) {
+        const off = v.currentTime - dp.start;
+        if (off >= 0 && off < dp.end - dp.start) { a.currentTime = off; a.play().catch(() => {}); }
+      }
+    }
     if (source) ensureAudioGraph(true);
+    // Desktop: first switch to 处理后 auto-renders the export-identical
+    // preview segment so A/B is a real difference, not a weak approx.
+    if (mode === 'processed' && source && desktopBridge()?.denoisePreview && !dp) {
+      void renderDenoisePreview();
+    }
+  }
+  /** Render current segment with the export FFmpeg chain + measure A/B. */
+  async function renderDenoisePreview() {
+    const bridge = desktopBridge();
+    if (!bridge?.denoisePreview || !fileRef.current || !source) return;
+    const filePath = bridge.getPathForFile?.(fileRef.current) || '';
+    if (!filePath) { setNotice(t('exportNeedSourcePath')); return; }
+    const start = Math.max(0, Math.min(sourceTime - 1, Math.max(0, source.duration - 15)));
+    const dur = Math.min(15, source.duration - start);
+    const fx = { ...audioDraftRef.current, enabled: true, normalize: true,
+      humNotch: (audioDraftRef.current.humNotch === 50 || audioDraftRef.current.humNotch === 60
+        ? audioDraftRef.current.humNotch : 60) as 50 | 60 };
+    setDenoiseRendering(true);
+    setNotice(t('denoiseRendering'));
+    try {
+      const r = await bridge.denoisePreview({
+        filePath, startSec: start, durationSec: dur,
+        chain: buildDenoiseFilterChain(fx),
+      });
+      if (!r.ok || !r.url) throw new Error(r.error || 'render failed');
+      denoisePreviewRef.current = {
+        url: r.url, start: r.startSec ?? start,
+        end: (r.startSec ?? start) + (r.durationSec ?? dur),
+        active: abModeRef.current === 'processed',
+      };
+      if (!denoiseAudioRef.current) denoiseAudioRef.current = new Audio();
+      denoiseAudioRef.current.src = r.url;
+      denoiseAudioRef.current.volume = volume;
+      denoiseAudioRef.current.playbackRate = playbackRate;
+      // Measured before/after numbers on the same segment.
+      const { samples, sampleRate } = await decodeAudio(fileRef.current);
+      const a0 = Math.floor(start * sampleRate), a1 = Math.floor((start + dur) * sampleRate);
+      const before = measureNoiseStats(samples.slice(a0, a1), sampleRate);
+      let after: NoiseStats | null = null;
+      try {
+        const buf = await (await fetch(r.url)).arrayBuffer();
+        const ctx = new AudioContext();
+        const decoded = await ctx.decodeAudioData(buf);
+        after = measureNoiseStats(new Float32Array(decoded.getChannelData(0)), decoded.sampleRate);
+        ctx.close().catch(() => {});
+      } catch { /* stats stay estimated */ }
+      if (after) setDenoiseStats({ before, after, measured: true });
+      setNotice(t('denoisePreviewReady', { from: fmt(start), to: fmt(start + dur) }));
+      const v = videoRef.current;
+      if (v && abModeRef.current === 'processed' && !v.paused) setAb('processed');
+    } catch (e: any) {
+      setNotice(t('denoisePreviewFailed', { msg: String(e?.message || e).slice(0, 200) }));
+    }
+    setDenoiseRendering(false);
+  }
+  /** Estimated after-stats for browser / pre-render display. */
+  function estimatedDenoiseStats(): { before: NoiseStats; after: NoiseStats; measured: boolean } | null {
+    if (denoiseStats) return denoiseStats;
+    const data = samplesRef.current;
+    if (!data) return null;
+    const before = measureNoiseStats(data.samples, data.sampleRate);
+    const dp = denoiseParams(audioDraft);
+    const gateDb = 20 * Math.log10(Math.max(0.001, dp.gateRange));
+    const after: NoiseStats = {
+      noiseDb: Math.max(-90, before.noiseDb + gateDb * 0.8 - dp.afftdnNr * 0.35),
+      loudDb: before.loudDb,
+      meanDb: audioDraft.normalize ? audioDraft.targetLoudnessDb : before.meanDb,
+    };
+    return { before, after, measured: false };
   }
   function applyDenoise() {
     const applied = { ...audioDraft, enabled: true, normalize: true,
@@ -1671,6 +1975,9 @@ export default function App() {
     const levelLabel = applied.denoiseLevel === 'light' ? t('denoiseLight')
       : applied.denoiseLevel === 'strong' ? t('denoiseStrong') : t('denoiseStandard');
     setNotice(t('denoiseApplied', { level: levelLabel }));
+    abModeRef.current = 'processed'; setAbMode('processed');
+    if (source) ensureAudioGraph(true);
+    if (desktopBridge()?.denoisePreview) void renderDenoisePreview();
   }
   function disableDenoise() {
     const applied = { ...ed.audioFx, enabled: false };
@@ -1721,10 +2028,11 @@ export default function App() {
     file: File; url: string; thumb: string; w: number; h: number;
     recipe: BatchRecipe | null;           // snapshot from "apply recipe", else current recipe
     kept: Segment[]; cues: Cue[];
-    outputUrl: string; srtUrl: string;
+    outputUrl: string; srtUrl: string; outputPath: string;
   }
   const [batchItems, setBatchItems] = useState<BatchRuntime[]>([]);
   const [recipe, setRecipe] = useState<BatchRecipe>(() => defaultRecipe({
+    format: desktopBridge() ? 'mp4' : 'webm',
     asrProvider: asr.provider, asrLanguageMode: asr.languageMode,
     asrModel: asr.provider === 'local' ? asr.localModel : asr.cloudModel,
     qikou: (() => { try { return coerceQikou(JSON.parse(localStorage.getItem('ph-qikou-defaults') || 'null')); } catch { return defaultQikou(); } })(),
@@ -1739,6 +2047,8 @@ export default function App() {
   const batchAbortRef = useRef<AbortController | null>(null);
   const batchJobIdRef = useRef('');
   const batchItemsRef = useRef<BatchRuntime[]>([]);
+  const [batchFolder, setBatchFolder] = useState('');
+  const batchFolderRef = useRef('');
   batchItemsRef.current = batchItems;
 
   function patchBatchItem(id: string, p: Partial<BatchRuntime>) {
@@ -1752,7 +2062,7 @@ export default function App() {
     if (rejected.length) setBatchNotice(t('dropNotVideo', { names: rejected.map(f => f.name).join(', ') }));
     for (const file of vids) {
       const base = newBatchItem(file.name);
-      const item: BatchRuntime = { ...base, file, url: '', thumb: '', w: 0, h: 0, recipe: null, kept: [], cues: [], outputUrl: '', srtUrl: '' };
+      const item: BatchRuntime = { ...base, file, url: '', thumb: '', w: 0, h: 0, recipe: null, kept: [], cues: [], outputUrl: '', srtUrl: '', outputPath: '' };
       setBatchItems(items => [...items, item]);
       try {
         const probed = await probeVideo(file);
@@ -1809,17 +2119,10 @@ export default function App() {
       if (cancelled()) throw new ExportCancelledError();
       await waitWhilePaused(item.id);
       const dur = item.duration || samples.length / sampleRate;
-      const silParams = recipeSilenceParams(r);
-      // custom mode = 气口 settings (noise-floor threshold + subtitle-gap sync
-      // when cues already exist from a previous run)
-      const kept = r.silenceMode === 'custom'
-        ? analyzeQikou(samples, sampleRate, r.qikou, item.cues).kept
-        : silParams ? detectSilence(samples, sampleRate, silParams).kept : [{ start: 0, end: dur }];
-      if (!kept.length || keptDuration(kept) <= 0.05) throw new Error(t('batchNoKept'));
-      patchBatchItem(item.id, { kept, duration: dur });
-      batchEvent(item.id, { type: 'progress', pct: 15 });
-
+      // v0.7.5: ASR first when enabled, so 气口 cuts align to word
+      // timings (cut between words, not mid-word) and subtitle gaps sync.
       let cues: Cue[] = item.cues;
+      let asrWords: { word: string; start: number; end: number }[] | undefined;
       if (r.asrEnabled) {
         batchEvent(item.id, { type: 'startRecognize' });
         await waitWhilePaused(item.id);
@@ -1833,7 +2136,7 @@ export default function App() {
             endpoint: asr.cloudEndpoint, apiKey: desktop ? '' : asr.cloudKey, model: r.asrModel, wav, mode,
             signal: ac.signal,
             transport: desktop?.cloudAsr ? cloudTransport(uid()) : undefined,
-            onStage: (_stage, pct) => batchEvent(item.id, { type: 'progress', pct: 15 + Math.round(pct * 0.3) }),
+            onStage: (_stage, pct) => batchEvent(item.id, { type: 'progress', pct: 5 + Math.round(pct * 0.25) }),
           });
         } else {
           if (!desktop?.asrTranscribe) throw new Error(t('localNeedsDesktop'));
@@ -1850,27 +2153,113 @@ export default function App() {
         }
         if (cancelled()) throw new ExportCancelledError();
         cues = segmentsToCues(tr.segments);
+        asrWords = tr.words?.length ? tr.words : undefined;
         patchBatchItem(item.id, { cues });
       }
+      const silParams = recipeSilenceParams(r);
+      const keptRaw = r.silenceMode === 'custom'
+        ? analyzeQikou(samples, sampleRate, r.qikou, cues, asrWords).kept
+        : silParams ? detectSilence(samples, sampleRate, silParams).kept : [{ start: 0, end: dur }];
+      const kept = snapBoundariesToValley(keptRaw, samples, sampleRate, { words: asrWords });
+      if (!kept.length || keptDuration(kept) <= 0.05) throw new Error(t('batchNoKept'));
+      patchBatchItem(item.id, { kept, duration: dur });
+      batchEvent(item.id, { type: 'progress', pct: 35 });
+
       batchEvent(item.id, { type: 'startExport' });
       await waitWhilePaused(item.id);
       if (!item.url) throw new Error(t('batchAudioDecodeFailed'));
-      const exportCtrl = { get paused() { return ctrl.paused; }, get cancelled() { return cancelled(); } };
-      const blob = await exportSegmentsWebM({
-        url: item.url, kept, cues, subtitlesEnabled: r.subtitlesEnabled,
-        aspect: r.aspect, resolution: r.resolution, zoom: r.zoom,
-        subSize: r.subSize, subColor: r.subColor, subBottom: r.subBottom,
-        control: exportCtrl,
-        onProgress: pct => batchEvent(item.id, { type: 'progress', pct: 45 + Math.round(pct * 0.54) }),
-        onAudioUnavailable: () => setBatchNotice(t('audioCaptureUnavailable')),
-      });
+      let outputUrl = '';
+      let outputPath = '';
+      let outputName = '';
+      if (r.format === 'mp4') {
+        const bridge = desktopBridge();
+        if (!bridge?.ffmpegExportJob) throw new Error(t('batchMp4NeedDesktop'));
+        const folder = batchFolderRef.current;
+        if (!folder) throw new Error(t('batchPickFolder'));
+        // Input path: real path via webUtils; stage a temp copy only
+        // when the file has no path (rare drag sources).
+        let inputPath = bridge.getPathForFile?.(item.file) || '';
+        let stagedPath = '';
+        if (!inputPath && bridge.stageBatchInput) {
+          const ext = (item.name.match(/\.[^.]+$/)?.[0] || '.mp4').toLowerCase();
+          const staged = await bridge.stageBatchInput({
+            ext, data: new Uint8Array(await item.file.arrayBuffer()),
+          });
+          if (!staged.ok || !staged.path) throw new Error(staged.error || t('exportNeedSourcePath'));
+          inputPath = staged.path; stagedPath = staged.path;
+        }
+        if (!inputPath) throw new Error(t('exportNeedSourcePath'));
+        outputName = applyNaming(r.namingPattern, item.name, 'mp4');
+        const sep = folder.includes('\\') ? '\\' : '/';
+        const outPath = folder.replace(/[\\/]+$/, '') + sep + outputName;
+        const clips: Clip[] = kept.map(k => ({
+          id: uid(), name: item.name, in: k.start, out: k.end,
+          transition: 'None', transitionDur: 0,
+        }));
+        const tempFiles: { token: string; ext: string; content?: string }[] = [];
+        let assToken: string | null = null;
+        if (r.subtitlesEnabled && cues.length) {
+          assToken = '__PH_TMP_ASS__';
+          const [aw, ah] = EXPORT_SIZES[r.aspect][r.resolution];
+          tempFiles.push({ token: assToken, ext: '.ass',
+            content: buildAssSubtitles(rippleRemapCues(cues, kept), [], {
+              width: aw, height: ah, subColor: r.subColor,
+              subBottomPct: r.subBottom, subStyle: 'custom',
+            }) });
+        }
+        const jobId = `batch-${item.id}`;
+        const off = bridge.onFfmpegProgress?.((pr: any) => {
+          if (pr.jobId === jobId) {
+            batchEvent(item.id, { type: 'progress', pct: 45 + Math.round(pr.pct * 0.54) });
+          }
+        });
+        try {
+          const buildArgs = (encoder: VideoEncoder) => buildMp4ExportCommand({
+            input: inputPath, clips, aspect: r.aspect, resolution: r.resolution,
+            assToken, audioFx: defaultAudioFx(), extraInputs: [], placements: [],
+            totalSec: keptDuration(kept), output: outPath, encoder,
+            sourceW: item.w || undefined, sourceH: item.h || undefined,
+            sourceDuration: dur, zoom: r.zoom,
+          });
+          const enc: VideoEncoder = encoderInfo?.preferred || 'libx264';
+          let res = await bridge.ffmpegExportJob({
+            args: buildArgs(enc), durationSec: keptDuration(kept),
+            tempFiles, jobId, uniqueOutput: true,
+          });
+          if (!res.ok && enc !== 'libx264' && !cancelled()) {
+            setBatchNotice(t('batchHwFallback'));
+            res = await bridge.ffmpegExportJob({
+              args: buildArgs('libx264'), durationSec: keptDuration(kept),
+              tempFiles, jobId, uniqueOutput: true,
+            });
+          }
+          if (cancelled()) throw new ExportCancelledError();
+          if (!res.ok) throw new Error(res.error || 'ffmpeg export failed');
+          outputPath = res.output || outPath;
+          outputName = outputPath.split(/[\\/]/).pop() || outputName;
+        } finally {
+          if (typeof off === 'function') off();
+          if (stagedPath) bridge.deleteStagedInput?.(stagedPath).catch(() => {});
+        }
+      } else {
+        const exportCtrl = { get paused() { return ctrl.paused; }, get cancelled() { return cancelled(); } };
+        const blob = await exportSegmentsWebM({
+          url: item.url, kept, cues, subtitlesEnabled: r.subtitlesEnabled,
+          aspect: r.aspect, resolution: r.resolution, zoom: r.zoom,
+          subSize: r.subSize, subColor: r.subColor, subBottom: r.subBottom,
+          control: exportCtrl,
+          onProgress: pct => batchEvent(item.id, { type: 'progress', pct: 45 + Math.round(pct * 0.54) }),
+          onAudioUnavailable: () => setBatchNotice(t('audioCaptureUnavailable')),
+        });
+        outputName = applyNaming(r.namingPattern, item.name, 'webm');
+        outputUrl = URL.createObjectURL(blob);
+      }
       const outDur = keptDuration(kept);
-      const outputName = applyNaming(r.namingPattern, item.name, 'webm');
       const srtUrl = cues.length ? URL.createObjectURL(new Blob([cuesToSrt(rippleRemapCues(cues, kept))], { type: 'text/plain' })) : '';
       batchEvent(item.id, {
         type: 'complete', outputName, outputDuration: outDur,
         savedSec: Math.max(0, dur - outDur), subtitleCount: cues.length,
-      }, { outputUrl: URL.createObjectURL(blob), srtUrl, kept, cues });
+      }, { outputUrl, outputPath, srtUrl, kept, cues });
       return 'done';
     } catch (e: any) {
       if (cancelled() || e instanceof ExportCancelledError || e?.name === 'AbortError') {
@@ -1888,9 +2277,17 @@ export default function App() {
       : scope === 'all' ? true : scope === 'selected' ? i.selected : (i.status === 'failed' || i.status === 'cancelled'));
     targets = targets.filter(i => !['analyzing', 'recognizing', 'exporting'].includes(i.status));
     if (!targets.length) { setBatchNotice(t('batchNoTargets')); return; }
+    // Batch MP4 writes to a folder chosen once for the whole queue.
+    const needsMp4 = targets.some(i => coerceRecipe(i.recipe || recipe).format === 'mp4');
+    if (needsMp4 && desktopBridge()?.pickOutputFolder && !batchFolderRef.current) {
+      const folder = await desktopBridge()!.pickOutputFolder!();
+      if (!folder) { setBatchNotice(t('batchFolderCancelled')); return; }
+      batchFolderRef.current = folder;
+      setBatchFolder(folder);
+    }
     // (Re)queue targets: done/failed/cancelled items run again from scratch.
     const ids = targets.map(i => i.id);
-    setBatchItems(items => items.map(i => (ids.includes(i.id) ? { ...i, ...transitionItem(i, { type: 'reset' }), outputUrl: '', srtUrl: '' } : i)));
+    setBatchItems(items => items.map(i => (ids.includes(i.id) ? { ...i, ...transitionItem(i, { type: 'reset' }), outputUrl: '', srtUrl: '', outputPath: '' } : i)));
     batchControlRef.current = { paused: false, cancelledIds: new Set() };
     setBatchPaused(false); setBatchRunning(true); setBatchNotice('');
     let done = 0, failed = 0, cancelledCount = 0;
@@ -2206,8 +2603,14 @@ export default function App() {
                 {item.status === 'failed' && item.error && <small>{t('batchItemError', { msg: item.error })}</small>}
                 <div className="row" style={{ margin: '6px 0 0' }}>
                   {item.outputUrl && <a href={item.outputUrl} download={item.outputName || applyNaming(recipe.namingPattern, item.name)}><button className="primary">{t('batchDownloadVideo')}</button></a>}
+                  {item.outputPath && <>
+                    <span className="badge ok">{item.outputName}</span>
+                    <button className="primary" onClick={() => desktopBridge()?.showInFolder?.(item.outputPath)}>{t('batchOpenFolder')}</button>
+                  </>}
                   {item.srtUrl && <a href={item.srtUrl} download={applyNaming(recipe.namingPattern, item.name, 'srt')}><button>{t('batchDownloadSrt')}</button></a>}
                   <button onClick={() => openBatchInEditor(item)}>{t('batchOpenInEditor')}</button>
+                  {item.kept.length > 0 &&
+                    <button onClick={() => { openBatchInEditor(item); setTimeout(() => enterReview(item.id), 600); }}>🎬 {t('reviewEnter')}</button>}
                   {(item.status === 'waiting' || ['analyzing', 'recognizing', 'exporting'].includes(item.status)) &&
                     <button onClick={() => cancelBatchItem(item.id)}>{t('batchCancelItem')}</button>}
                   {(item.status === 'failed' || item.status === 'cancelled') &&
@@ -2312,7 +2715,24 @@ export default function App() {
               <option value="480p">{t('res480')}</option>
             </select></label>
           <label>{t('batchFormat')}
-            <select value={recipe.format} disabled><option value="webm">{t('batchFormatWebmOnly')}</option></select></label>
+            <select value={recipe.format} onChange={e => setR({ format: e.target.value as BatchRecipe['format'] })}>
+              <option value="mp4">{t('batchFormatMp4')}</option>
+              <option value="webm">{t('batchFormatWebm')}</option>
+            </select></label>
+          <p className="muted">{t('batchFormatNote')}</p>
+          {recipe.format === 'mp4' && !desktop && <p className="draft-dirty">{t('batchMp4NeedDesktop')}</p>}
+          {recipe.format === 'mp4' && desktop && (
+            <div className="row">
+              <button onClick={async () => {
+                const folder = await desktop.pickOutputFolder?.();
+                if (folder) { batchFolderRef.current = folder; setBatchFolder(folder); }
+              }}>{t('batchPickFolder')}</button>
+              <span className="muted">{batchFolder
+                ? t('batchOutputFolder', { dir: batchFolder })
+                : t('batchPickFolder')}</span>
+            </div>)}
+          <p className="muted">{t('batchEncoder', {
+            enc: ENCODER_LABEL[encoderInfo?.preferred || 'libx264'] })}</p>
           <label>{t('batchNaming')}
             <input value={recipe.namingPattern} onChange={e => setRecipe(r => ({ ...r, namingPattern: e.target.value }))} /></label>
           <div className="row">
@@ -2903,10 +3323,80 @@ export default function App() {
               onChange={e => { setVolume(+e.target.value); if (videoRef.current) { videoRef.current.muted = false; videoRef.current.volume = +e.target.value; } }} /></label>
             {playProblem && desktop?.transcodePreview &&
               <button className="primary" onClick={transcodeFix}>{t('transcodeFixBtn')}</button>}
+            <span className="row" style={{ margin: 0 }} role="group" aria-label={t('reviewSpeed', { v: playbackRate })}>
+              {REVIEW_SPEEDS.map(r =>
+                <button key={r} className={playbackRate === r ? 'primary' : ''}
+                  onClick={() => setRate(r)}>{r}×</button>)}
+            </span>
+            <button className={previewCut ? 'primary' : ''} onClick={() => setPreviewCut(!previewCut)}>
+              {previewCut ? t('previewCutOn') : t('previewCutOff')}</button>
+            {!reviewMode
+              ? <button className="primary" disabled={!source} onClick={() => enterReview()}>🎬 {t('reviewEnter')}</button>
+              : <button onClick={exitReview}>{t('reviewExit')}</button>}
             <button onClick={() => videoRef.current?.requestFullscreen?.()}>{t('fullscreen')}</button>
             {(['9:16', '16:9', '1:1'] as Aspect[]).map(a =>
               <button key={a} className={ed.aspect === a ? 'primary' : ''} onClick={() => patch({ aspect: a })}>{a}</button>)}
           </div>
+          {source && !ed.cues.length && !transcript && (
+            <div className="qikou-card" style={{ maxWidth: 640, margin: '8px auto' }}>
+              <b>{t('asrPromptTitle')}</b>
+              <p className="muted" style={{ margin: '4px 0' }}>{t('asrPromptBody')}</p>
+              <div className="row">
+                <label>{t('spokenLanguage')}<select value={asr.languageMode}
+                  onChange={e => setAsr({ ...asr, languageMode: e.target.value as AsrSettings['languageMode'] })}>
+                  {LANGUAGE_MODES.map(m => <option key={m.id} value={m.id}>{langModeLabel(t, m.id)}</option>)}</select></label>
+                <button className="qikou-primary" disabled={asrJob.running}
+                  onClick={() => void runTranscription()}>
+                  {asrJob.running ? `${t('transcribing')} ${asrJob.pct}%` : t('asrPromptBtn')}</button>
+              </div>
+              {asrJob.running && <progress value={asrJob.pct} max={100} style={{ width: '100%' }} />}
+              {asrJob.error && <p className="draft-dirty">{asrJob.error}</p>}
+            </div>)}
+          {transcript?.words?.length ? (
+            <p className="muted" style={{ textAlign: 'center' }}>
+              {t('asrWordTimesReady', { n: transcript.words.length })}</p>) : null}
+          {reviewMode && (() => {
+            const sum = reviewSummary(reviewSegs);
+            const curIdx = reviewIndexAt(reviewSegs, sourceTime);
+            const cur = curIdx >= 0 ? reviewSegs[curIdx] : null;
+            return (
+              <div className="qikou-card" style={{ maxWidth: 760, margin: '8px auto' }}>
+                <b>{t('reviewTitle')}</b>{' '}
+                <span className="badge">{t('reviewSpeed', { v: playbackRate })}</span>{' '}
+                {cur && <span className="badge">{t('reviewSegment', { n: cur.index + 1, total: reviewSegs.length })} · {fmt(cur.start)}–{fmt(cur.end)}</span>}
+                <p className="muted" style={{ margin: '4px 0' }}>{t('reviewNote')}</p>
+                <p className="muted" style={{ margin: '4px 0' }}>
+                  {t('reviewSummary', { pass: sum.pass, fail: sum.fail, pending: sum.pending, total: sum.total })}
+                  {sum.allPassed ? ` ${t('reviewAllPass')}` : ''}</p>
+                <div className="row">
+                  {REVIEW_SPEEDS.map(r =>
+                    <button key={r} className={playbackRate === r ? 'primary' : ''}
+                      onClick={() => setRate(r)}>{r}×</button>)}
+                </div>
+                <div className="row">
+                  <button className="qikou-primary" disabled={!cur} onClick={() => reviewVerdict('pass')}>{t('reviewPass')}</button>
+                  <button disabled={!cur} onClick={() => reviewVerdict('fail')}>{t('reviewFail')}</button>
+                  <button onClick={() => { undo(); }}>{t('reviewUndoCut')}</button>
+                  {reviewBatchId && <button onClick={() => {
+                    const items = batchItemsRef.current;
+                    const at = items.findIndex(i => i.id === reviewBatchId);
+                    const nextItem = items.slice(at + 1).find(i => i.kept.length || i.duration);
+                    if (nextItem) { openBatchInEditor(nextItem); setTimeout(() => enterReview(nextItem.id), 600); }
+                  }}>{t('reviewNextBatch')}</button>}
+                  <button onClick={exitReview}>{t('reviewExit')}</button>
+                </div>
+                <div className="row" style={{ flexWrap: 'wrap' }}>
+                  {reviewSegs.map(seg => (
+                    <button key={seg.index}
+                      className={cur?.index === seg.index ? 'primary' : ''}
+                      style={seg.verdict === 'pass' ? { borderColor: '#2a8a5a' }
+                        : seg.verdict === 'fail' ? { borderColor: '#c0392b' } : undefined}
+                      onClick={() => { if (videoRef.current) { fadeJump(); videoRef.current.currentTime = seg.start; void safePlay(); } }}>
+                      {seg.index + 1}. {fmt(seg.start)}–{fmt(seg.end)}
+                      {seg.verdict === 'pass' ? ' ✅' : seg.verdict === 'fail' ? ' ❌' : ''}</button>))}
+                </div>
+              </div>);
+          })()}
           {notice && <p className="muted" style={{ maxWidth: 640, textAlign: 'center' }}>{notice}</p>}
           {busy && <p className="muted">{busy}</p>}
         </div>
@@ -2998,18 +3488,76 @@ export default function App() {
                 <button className="primary" onClick={runAdaptive} disabled={!source}>{t('adaptiveRun')}</button>
                 {adaptive && <button className="qikou-primary" onClick={applyAdaptiveRec}>{t('adaptiveApply')}</button>}
               </div>
+              {asrJob.running && <div>
+                <progress value={asrJob.pct} max={100} style={{ width: '100%' }} />
+                <p className="muted">{t('adaptiveAutoAsr')} {asrJob.pct}%</p></div>}
               {adaptive && <>
-                <p className="muted">{t('adaptiveResult', {
-                  wpm: Math.round(adaptive.speech.wpm),
-                  pace: t(adaptive.speech.pace === 'fast' ? 'paceFast' : adaptive.speech.pace === 'slow' ? 'paceSlow' : 'paceNormal'),
-                  sps: adaptive.speech.syllablesPerSec.toFixed(1),
-                  sp: adaptive.speech.sentencePauseMedian.toFixed(2),
-                  tone: t(adaptive.tone.intensity === 'strong' ? 'toneStrong' : adaptive.tone.intensity === 'soft' ? 'toneSoft' : 'toneNormal'),
-                  dyn: adaptive.tone.dynamicRangeDb.toFixed(0) })}</p>
+                {adaptive.speech.wordCount > 0
+                  ? <p className="muted">{t('adaptiveDetail', {
+                      wpm: Math.round(adaptive.speech.wpm),
+                      cpm: Math.round(adaptive.speech.charsPerSec * 60),
+                      sps: adaptive.speech.syllablesPerSec.toFixed(1),
+                      sp: adaptive.speech.sentencePauseMedian.toFixed(2),
+                      ip: adaptive.speech.intraPauseMedian.toFixed(2),
+                      pm: adaptive.speech.pauseMedian.toFixed(2),
+                      p90: adaptive.speech.pauseP90.toFixed(2),
+                      tone: t(adaptive.tone.intensity === 'strong' ? 'toneStrong' : adaptive.tone.intensity === 'soft' ? 'toneSoft' : 'toneNormal'),
+                      dyn: adaptive.tone.dynamicRangeDb.toFixed(0),
+                      drop: adaptive.tone.sentenceEndDropDb.toFixed(1) })}</p>
+                  : adaptive.energy && <p className="muted">{t('adaptiveEnergyEstimate', {
+                      onsets: adaptive.energy.onsetsPerMin,
+                      voiced: Math.round(adaptive.energy.voicedRatio * 100),
+                      pauses: adaptive.energy.pauseCount,
+                      pauseMed: adaptive.energy.pauseMedianSec.toFixed(2) })}</p>}
                 <p className="muted">{t('adaptiveRecommend', {
                   min: adaptive.rec.minPauseSec.toFixed(2), pad: adaptive.rec.breathingPaddingSec.toFixed(2),
                   sens: adaptive.rec.noiseSensitivity })}</p>
+                <p className="muted">{t('adaptiveReasons', { reasons: adaptiveReasonText(adaptive.rec.reasons) })}</p>
               </>}
+            </div>
+            <div className="qikou-card">
+              <h3 style={{ margin: '0 0 4px' }}>{t('retakeTitle')}</h3>
+              <p className="muted">{t('retakeNote')}</p>
+              <div className="row">
+                <button className="primary" disabled={!source} onClick={runRetakeDetect}>{t('retakeDetect')}</button>
+                {!ed.cues.length && !transcript &&
+                  <button className="qikou-primary" disabled={asrJob.running || !source}
+                    onClick={async () => { const tr = await runTranscription(); if (tr) setTimeout(runRetakeDetect, 50); }}>
+                    {asrJob.running ? `${t('transcribing')} ${asrJob.pct}%` : t('retakeGoAsr')}</button>}
+              </div>
+              {retakeInterpolated && retakes.length > 0 && <p className="muted">{t('retakeInterpolated')}</p>}
+              {retakeRan && retakes.length === 0 && <p className="muted">
+                {ed.cues.length || transcript ? t('retakeNone') : t('retakeNeedAsr')}</p>}
+              {retakes.map(r => (
+                <div key={r.id} className="list-item">
+                  <label className="row" style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+                    <input type="checkbox" checked={retakeChecked.has(r.id)} style={{ marginTop: 3 }}
+                      onChange={e => setRetakeChecked(prev => {
+                        const next = new Set(prev);
+                        if (e.target.checked) next.add(r.id); else next.delete(r.id);
+                        return next;
+                      })} />
+                    <span>
+                      <span className="badge warn">{retakeKindLabel(r.kind)}</span>{' '}
+                      <small>{fmt(r.start)} → {fmt(r.end)}（{(r.end - r.start).toFixed(1)}s）</small><br />
+                      <span style={{ textDecoration: 'line-through', opacity: 0.75 }}>
+                        {t('retakeDelete')}：{r.deleteText}</span><br />
+                      <span>{t('retakeKeep')}：{r.keepText}</span>
+                    </span>
+                  </label>
+                  <div className="row">
+                    <button onClick={() => {
+                      const tl = sourceToTimeline(Math.max(0, r.start - 0.6));
+                      if (tl !== null) { seek(tl); void safePlay(); }
+                      else if (videoRef.current) { videoRef.current.currentTime = Math.max(0, r.start - 0.6); void safePlay(); }
+                    }}>▶ {t('auditionPlain')}</button>
+                  </div>
+                </div>))}
+              {retakes.length > 0 && (
+                <div className="draft-box">
+                  <button className="qikou-primary" disabled={!retakeChecked.size} onClick={applyRetakes}>
+                    {t('retakeApply', { n: retakeChecked.size })}</button>
+                </div>)}
             </div>
             {qikouOpen && <div className="qikou-card">
               <div className="qikou-head"><span className="qikou-scissors">✂️</span>
@@ -3178,7 +3726,23 @@ export default function App() {
             <div className="row">
               <button className={abMode === 'original' ? 'primary' : ''} onClick={() => setAb('original')}>{t('denoiseABOriginal')}</button>
               <button className={abMode === 'processed' ? 'primary' : ''} onClick={() => setAb('processed')}>{t('denoiseABProcessed')}</button>
+              {desktopBridge()?.denoisePreview &&
+                <button disabled={!source || denoiseRendering} onClick={() => void renderDenoisePreview()}>
+                  {denoiseRendering ? t('denoiseRendering') : t('denoiseRenderPreview')}</button>}
             </div>
+            <p className="muted">{t('denoiseAbNote')}</p>
+            {(() => {
+              const st = estimatedDenoiseStats();
+              if (!st || !source) return null;
+              const f = (n: number) => n.toFixed(1);
+              const delta = st.after.noiseDb - st.before.noiseDb;
+              return <p className="muted">{t('denoiseStats', {
+                noiseBefore: f(st.before.noiseDb), noiseAfter: f(st.after.noiseDb),
+                noiseDelta: `${delta <= 0 ? '−' : '+'}${Math.abs(delta).toFixed(1)} dB`,
+                loudBefore: f(st.before.loudDb), loudAfter: f(st.after.loudDb),
+                meanBefore: f(st.before.meanDb), meanAfter: f(st.after.meanDb),
+              })}{st.measured ? '' : ` ${t('denoiseStatsEstimate')}`}</p>;
+            })()}
             <div className="draft-box">
               {audioDirty
                 ? <p className="draft-dirty">{t('draftDirty')}</p>
@@ -3284,6 +3848,9 @@ export default function App() {
                     {mp4Busy ? t('exportMp4Busy', { pct: mp4Pct }) : t('exportMp4Btn')}</button>
                 </div>
               : <p className="muted">{t('exportDesktopOnly')}</p>}
+            <p className="muted">{t('exportEncoderUsed', {
+              enc: ENCODER_LABEL[encoderInfo?.preferred || 'libx264'] })}
+              {mp4Busy && mp4Eta !== null ? ` · ${mp4Pct}% · ${t('exportEta', { sec: Math.ceil(mp4Eta) })}` : ''}</p>
             {mp4Busy && <progress value={mp4Pct} max={100} />}
             {mp4Path && <div className="list-item">
               <p className="muted" style={{ wordBreak: 'break-all' }}>{t('exportMp4Done', { path: mp4Path })}</p>
@@ -3330,12 +3897,25 @@ export default function App() {
           {ed.clips.map((c, i) => {
             const slice = source && peaks.length ? peaks.slice(Math.floor(c.in / source.duration * peaks.length), Math.ceil(c.out / source.duration * peaks.length)) : [];
             const bars = slice.filter((_, j) => j % Math.max(1, Math.floor(slice.length / 60)) === 0);
+            const inReview = reviewMode && reviewSegs.some(seg =>
+              seg.start >= c.in - 0.01 && seg.end <= c.out + 0.01
+              && sourceTime >= seg.start && sourceTime < seg.end);
             return <div key={c.id} className={`clip ${selClip === c.id ? 'sel' : ''}`}
-              style={{ left: clipStarts[i] * pxPerSec, width: Math.max(24, (c.out - c.in) * pxPerSec) }}
+              style={{ left: clipStarts[i] * pxPerSec, width: Math.max(24, (c.out - c.in) * pxPerSec),
+                ...(inReview ? { outline: '3px solid #ffd166', zIndex: 2 } : {}) }}
               onClick={e => { e.stopPropagation(); setSelClip(c.id); seek(clipStarts[i]); }}>
               <div className="wave">{bars.map((p, j) => <i key={j} style={{ height: `${Math.max(8, p * 100)}%` }} />)}</div>
               <span style={{ position: 'relative' }}>{i + 1}. {fmt(c.in)}–{fmt(c.out)}{c.transition !== 'None' ? ` · ${transitionLabel(t, c.transition)}` : ''}</span>
             </div>;
+          })}
+          {retakes.filter(r => retakeChecked.has(r.id)).map(r => {
+            const a = sourceToTimeline(r.start);
+            if (a === null) return null;
+            const b = sourceToTimeline(Math.max(r.start, r.end - 0.001));
+            const end = b === null ? a + 0.2 : Math.max(a + 0.05, b);
+            return <div key={`retake-${r.id}`} className="qikou-mark"
+              style={{ left: a * pxPerSec, width: Math.max(3, (end - a) * pxPerSec), background: 'rgba(255,140,0,.85)' }}
+              title={`${retakeKindLabel(r.kind)} ${fmt(r.start)}–${fmt(r.end)}`}>🔁</div>;
           })}
           {(qikouAnalysis?.silence || []).map((seg, i) => {
             const a = sourceToTimeline(seg.start); const b = sourceToTimeline(Math.max(seg.start, seg.end - 0.001));

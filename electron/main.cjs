@@ -363,7 +363,21 @@ handle('ffmpeg-export-job', async (event, job) => new Promise((resolve) => {
   }
   const invalid = validateFfmpegArgs(args);
   if (invalid) { cleanup(); return done({ ok: false, error: invalid }); }
-  const output = args[args.length - 1];
+  let output = args[args.length - 1];
+  const parentDir = path.dirname(path.resolve(output));
+  if (!fs.existsSync(parentDir) || !fs.statSync(parentDir).isDirectory()) {
+    cleanup(); return done({ ok: false, error: `Output folder does not exist: ${parentDir}` });
+  }
+  // Batch exports must never silently overwrite an earlier result.
+  if (job.uniqueOutput && fs.existsSync(output)) {
+    const ext = path.extname(output);
+    const base = output.slice(0, output.length - ext.length);
+    let n = 1;
+    while (fs.existsSync(`${base}-${n}${ext}`)) n++;
+    output = `${base}-${n}${ext}`;
+    args[args.length - 1] = output;
+  }
+  const jobId = typeof job.jobId === 'string' ? job.jobId.slice(0, 64) : '';
   const durationSec = typeof job.durationSec === 'number' && job.durationSec > 0 ? job.durationSec : 0;
   const bin = ffmpegPath() || 'ffmpeg';
   const proc = trackProc(spawn(bin, args.slice(1)));
@@ -379,7 +393,7 @@ handle('ffmpeg-export-job', async (event, job) => new Promise((resolve) => {
         const pct = Math.min(99, Math.floor(sec / durationSec * 100));
         if (pct !== lastPct) {
           lastPct = pct;
-          safeSend(event.sender, 'ffmpeg-export-progress', { pct });
+          safeSend(event.sender, 'ffmpeg-export-progress', { pct, jobId });
         }
       }
     }
@@ -388,10 +402,144 @@ handle('ffmpeg-export-job', async (event, job) => new Promise((resolve) => {
   proc.on('close', code => {
     cleanup();
     const ok = code === 0 && fs.existsSync(output) && fs.statSync(output).size > 0;
-    if (ok) safeSend(event.sender, 'ffmpeg-export-progress', { pct: 100 });
+    if (ok) safeSend(event.sender, 'ffmpeg-export-progress', { pct: 100, jobId });
     done({ ok, output: ok ? output : '', error: ok ? '' : (err.slice(-2000) || `ffmpeg exited ${code}`) });
   });
 }));
+
+
+/* ---------------- v0.7.5: batch MP4 / fast export / denoise preview ---------------- */
+handle('pick-output-folder', async () => {
+  const r = await dialog.showOpenDialog({
+    properties: ['openDirectory', 'createDirectory'],
+    title: 'MP4 output folder',
+  });
+  return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
+});
+
+/* Hardware encoder probe: an encoder listed by `ffmpeg -encoders` does
+   not prove the GPU/driver works, so each candidate is test-encoded
+   (0.2 s of testsrc to the null muxer) once and cached. Preferred =
+   first that actually encodes; CPU libx264 veryfast is the fallback. */
+let encoderProbeCache = null;
+function probeEncoder(bin, enc) {
+  return new Promise((resolve) => {
+    const args = ['-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=0.2',
+      '-frames:v', '2', '-c:v', enc, '-f', 'null', '-'];
+    const proc = trackProc(spawn(bin, args));
+    let err = '';
+    proc.stderr.on('data', d => { err = (err + d.toString()).slice(-2000); });
+    const timer = setTimeout(() => { try { proc.kill(); } catch { /* noop */ } resolve(false); }, 15000);
+    proc.on('error', () => { clearTimeout(timer); resolve(false); });
+    proc.on('close', code => { clearTimeout(timer); resolve(code === 0); });
+  });
+}
+handle('ffmpeg-encoders', async () => {
+  if (encoderProbeCache) return encoderProbeCache;
+  const bin = ffmpegPath() || 'ffmpeg';
+  const candidates = process.platform === 'darwin'
+    ? ['h264_videotoolbox']
+    : ['h264_nvenc', 'h264_qsv', 'h264_videotoolbox'];
+  const available = [];
+  for (const enc of candidates) {
+    // Sequential: probing NVENC+QSV in parallel can contend for the GPU.
+    if (await probeEncoder(bin, enc)) available.push(enc);
+  }
+  encoderProbeCache = {
+    available,
+    preferred: available[0] || 'libx264',
+    cpu: 'libx264',
+    platform: process.platform,
+  };
+  return encoderProbeCache;
+});
+
+/* Stage a batch input that has no real path (rare: some drag sources)
+   into DATA_DIR/batch-tmp so FFmpeg can read it. Extension whitelist,
+   size cap, random name; delete-staged-input only removes files inside
+   that folder (path traversal checked after resolve). */
+const BATCH_TMP_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.m4v', '.avi', '.mpg', '.mpeg', '.wmv', '.flv', '.ts', '.mts']);
+handle('stage-batch-input', async (_e, payload) => {
+  try {
+    const ext = String(payload && payload.ext || '').toLowerCase();
+    if (!BATCH_TMP_EXTS.has(ext)) return { ok: false, error: 'Unsupported video extension for batch staging.' };
+    const data = payload && payload.data;
+    const buf = Buffer.isBuffer(data) ? data
+      : data instanceof Uint8Array ? Buffer.from(data)
+      : data instanceof ArrayBuffer ? Buffer.from(new Uint8Array(data)) : null;
+    if (!buf || !buf.length) return { ok: false, error: 'Empty batch input.' };
+    if (buf.length > 2_000_000_000) return { ok: false, error: 'Batch input too large to stage (2 GB cap).' };
+    const dir = path.join(DATA_DIR, 'batch-tmp');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `batch-${crypto.randomBytes(10).toString('hex')}${ext}`);
+    fs.writeFileSync(file, buf);
+    return { ok: true, path: file, staged: true };
+  } catch (e) {
+    return { ok: false, error: `Could not stage batch input: ${String(e && e.message || e)}` };
+  }
+});
+handle('delete-staged-input', async (_e, filePath) => {
+  try {
+    const dir = path.resolve(path.join(DATA_DIR, 'batch-tmp'));
+    const target = path.resolve(String(filePath || ''));
+    if (!target.startsWith(dir + path.sep)) return { ok: false, error: 'Not a staged batch file.' };
+    fs.unlinkSync(target);
+    return { ok: true };
+  } catch { return { ok: false, error: 'Staged file already gone.' }; }
+});
+
+/* Denoise A/B preview render (v0.7.5): render a short segment with the
+   SAME FFmpeg chain the MP4 export uses, so "processed" audition is the
+   export sound, not a weaker WebAudio approximation. The renderer sends
+   the chain built by lib/audioFx.buildDenoiseFilterChain; main only
+   accepts an allowlist of audio filter names with plain numeric/keyword
+   options (no file-reading filters, no graph escapes). */
+const DENOISE_FILTER_ALLOW = new Set(['highpass', 'bandreject', 'afftdn', 'agate',
+  'equalizer', 'acompressor', 'loudnorm', 'alimiter', 'aresample', 'volume']);
+function validateDenoiseChain(chain) {
+  if (typeof chain !== 'string' || !chain || chain.length > 4000) return 'Invalid denoise chain.';
+  if (/[\[\];'"\\]/.test(chain)) return 'Invalid denoise chain.';
+  for (const part of chain.split(',')) {
+    const name = part.split('=')[0].trim();
+    if (!DENOISE_FILTER_ALLOW.has(name)) return `Denoise filter not allowed: ${name}`;
+    if (!/^[a-z0-9_]+(=[a-zA-Z0-9_.:+-]+)?$/.test(part.trim())) return 'Invalid denoise filter options.';
+  }
+  return null;
+}
+handle('denoise-preview', async (_e, payload) => {
+  const { filePath, startSec, durationSec, chain } = payload || {};
+  if (typeof filePath !== 'string' || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile())
+    return { ok: false, error: 'Source video not found for denoise preview.' };
+  if (!/\.(mp4|mov|webm|mkv|avi|m4v|mpg|mpeg|wmv|flv|ts|mts)$/i.test(filePath))
+    return { ok: false, error: 'Denoise preview only accepts video files.' };
+  const invalid = validateDenoiseChain(chain);
+  if (invalid) return { ok: false, error: invalid };
+  const start = Math.max(0, Math.min(86400, Number(startSec) || 0));
+  const dur = Math.max(1, Math.min(30, Number(durationSec) || 15));
+  const cacheDir = path.join(DATA_DIR, 'denoise-preview');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const st = fs.statSync(filePath);
+  const key = crypto.createHash('sha256')
+    .update(`${filePath}:${st.size}:${st.mtimeMs}:${start.toFixed(2)}:${dur}:${chain}`)
+    .digest('hex').slice(0, 24);
+  const out = path.join(cacheDir, `denoise-${key}.wav`);
+  const url = require('url').pathToFileURL(out).href;
+  if (fs.existsSync(out) && fs.statSync(out).size > 0)
+    return { ok: true, url, path: out, startSec: start, durationSec: dur, cached: true };
+  const bin = ffmpegPath() || 'ffmpeg';
+  const args = ['-y', '-ss', String(start), '-t', String(dur), '-i', filePath,
+    '-vn', '-af', chain, '-ar', '48000', '-ac', '1', out];
+  return new Promise((resolve) => {
+    const proc = trackProc(spawn(bin, args));
+    let err = '';
+    proc.stderr.on('data', d => { err = (err + d.toString()).slice(-4000); });
+    proc.on('error', e => resolve({ ok: false, error: `ffmpeg not available (${bin}): ${e}` }));
+    proc.on('close', code => resolve(code === 0 && fs.existsSync(out) && fs.statSync(out).size > 0
+      ? { ok: true, url, path: out, startSec: start, durationSec: dur }
+      : { ok: false, error: err.slice(-1200) || `ffmpeg exited ${code}` }));
+  });
+});
 
 /* ---------------- model manager ---------------- */
 const MODEL_CATALOG = [

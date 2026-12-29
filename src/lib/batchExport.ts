@@ -101,11 +101,15 @@ export async function exportSegmentsWebM(opts: SegmentExportOptions): Promise<Bl
 
   const stream = cv.captureStream(30);
   let actx: AudioContext | null = null;
+  let joinGain: GainNode | null = null;
   try {
     actx = new AudioContext();
     const src = actx.createMediaElementSource(v);
     const dest = actx.createMediaStreamDestination();
-    src.connect(dest); // recording only — deliberately not actx.destination
+    // v0.7.5 join fade: 30 ms gain dip at every segment splice so the
+    // recorded audio does not click / 卡顿 at cuts.
+    joinGain = actx.createGain();
+    src.connect(joinGain); joinGain.connect(dest); // recording only
     dest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
     if (actx.state === 'suspended') await actx.resume().catch(() => {});
   } catch { opts.onAudioUnavailable?.(); }
@@ -147,6 +151,13 @@ export async function exportSegmentsWebM(opts: SegmentExportOptions): Promise<Bl
           }
           const done = elapsedBefore + Math.max(0, Math.min(seg.end - seg.start, v.currentTime - seg.start));
           opts.onProgress?.(Math.min(100, Math.round(done / totalKept * 100)));
+          if (joinGain && actx) {
+            const remain = seg.end - v.currentTime;
+            const into = v.currentTime - seg.start;
+            const g = remain < 0.04 ? Math.max(0.02, remain / 0.04)
+              : into < 0.04 ? Math.max(0.02, into / 0.04) : 1;
+            joinGain.gain.setTargetAtTime(g, actx.currentTime, 0.008);
+          }
           if (v.currentTime >= seg.end - 0.03 || v.ended) { resolve(); return; }
           requestAnimationFrame(draw);
         };
