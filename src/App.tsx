@@ -1278,9 +1278,17 @@ export default function App() {
     setQikouApplied(false);
   }
   const qikouDraftRef = useRef(qikouDraft); qikouDraftRef.current = qikouDraft;
+  const qikouDecodeCache = useRef<{ file: File; samples: Float32Array; sampleRate: number } | null>(null);
+  const [qikouPreviewError, setQikouPreviewError] = useState(false);
   async function computeQikouAnalysis(settings: QikouSettings): Promise<QikouAnalysis | null> {
     if (!fileRef.current) return null;
-    const { samples, sampleRate } = await decodeAudio(fileRef.current);
+    // v0.7.4: cache decoded audio so dragging sliders re-analyzes instantly
+    // instead of re-decoding the whole file (which made live preview lag/fail silently).
+    if (!qikouDecodeCache.current || qikouDecodeCache.current.file !== fileRef.current) {
+      const d = await decodeAudio(fileRef.current);
+      qikouDecodeCache.current = { file: fileRef.current, samples: d.samples, sampleRate: d.sampleRate };
+    }
+    const { samples, sampleRate } = qikouDecodeCache.current;
     const cuesForGaps = edRef.current.cuesTimeline ? [] : edRef.current.cues;
     return analyzeQikou(samples, sampleRate, settings, cuesForGaps);
   }
@@ -1293,8 +1301,9 @@ export default function App() {
         if (!cancelled && r) {
           setQikouAnalysis(r);
           setSilResult({ silence: r.silence, kept: r.kept });
+          setQikouPreviewError(false);
         }
-      }).catch(() => { /* preview is best-effort; apply re-checks */ });
+      }).catch(() => { if (!cancelled) setQikouPreviewError(true); });
     }, 300);
     return () => { cancelled = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1333,6 +1342,7 @@ export default function App() {
         ? <p className="muted" style={{ margin: 0 }}>{t('qikouPreview', { n: qikouPrev.cutCount, sec: qikouPrev.savedSec.toFixed(1), dur: fmt(qikouPrev.keptSec), orig: fmt(qikouPrev.durationSec) })}</p>
         : source ? <p className="muted" style={{ margin: 0 }}>{t('qikouPreviewNone')}</p> : null}
       {qikouPrev?.overcut && <p className="muted" style={{ margin: '4px 0 0' }}>{t('qikouOvercut')}</p>}
+      {qikouPreviewError && source && <p className="draft-dirty">{t('analysisFailed')}</p>}
       {qikouDirty
         ? <p className="draft-dirty">{t('draftDirty')}</p>
         : qikouApplied ? <p className="draft-applied">{t('draftApplied')}</p> : null}
@@ -3037,6 +3047,15 @@ export default function App() {
               <div className="row">{(['gentle', 'standard', 'strong'] as const).map(k =>
                 <button key={k} className={qikouDraft.minPauseSec === QIKOU_PRESETS[k].minPauseSec ? 'primary' : ''}
                   onClick={() => setQikou(QIKOU_PRESETS[k])}>{t(k === 'gentle' ? 'qikouPresetGentle' : k === 'standard' ? 'qikouPresetStandard' : 'qikouPresetStrong')}</button>)}</div>
+              {/* v0.7.4: 应用裁切 bar directly under the manual sliders/presets,
+                  sticky so it is never below the fold of the narrow panel. */}
+              <div className="qikou-apply-bar">
+                {qikouPreviewBox}
+                <div className="row" style={{ marginTop: 6 }}>
+                  <button className={`qikou-primary${qikouDirty ? ' qikou-apply-dirty' : ''}`} onClick={applyQikou} disabled={!source}>✂️ {t('qikouApply')}</button>
+                  {qikouApplied && <button onClick={() => { undo(); setQikouApplied(false); }}>{t('undo')}</button>}
+                </div>
+              </div>
               <label className="row" style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
                 <input type="checkbox" checked={qikouDraft.syncSubtitleGaps} style={{ marginTop: 3 }}
                   onChange={e => setQikou({ syncSubtitleGaps: e.target.checked })} />
@@ -3069,14 +3088,13 @@ export default function App() {
                       onChange={e => setQikou({ fps: +e.target.value || 30 })} /></label>
                 </div>
               </details>
-              {qikouPreviewBox}
               {qikouAnalysis && qikouAnalysis.silence.length <= 2 && <p className="muted">{t('qikouFewHint')}</p>}
               <div className="qikou-footer">
                 <button onClick={() => setQikouOpen(false)}>{t('qikouClose')}</button>
                 <span style={{ flex: 1 }} />
                 {qikouApplied && <button onClick={() => { undo(); setQikouApplied(false); }}>{t('undo')}</button>}
                 <button onClick={analyzeQikouRun}>{t('qikouReanalyze')}</button>
-                <button className="qikou-primary" onClick={applyQikou} disabled={!source}>{t('qikouApply')}</button>
+                <button className={`qikou-primary${qikouDirty ? ' qikou-apply-dirty' : ''}`} onClick={applyQikou} disabled={!source}>✂️ {t('qikouApply')}</button>
               </div>
             </div>}
             <h3>{t('silenceTitle')}</h3>
@@ -3325,7 +3343,7 @@ export default function App() {
             const end = b === null ? a + 0.2 : Math.max(a + 0.05, b);
             return <div key={`qikou-${i}`} className="qikou-mark"
               style={{ left: a * pxPerSec, width: Math.max(3, (end - a) * pxPerSec) }}
-              title={`${fmt(seg.start)}–${fmt(seg.end)}`} />;
+              title={`${fmt(seg.start)}–${fmt(seg.end)}`}>✂</div>;
           })}
           <div className="playhead" style={{ left: playhead * pxPerSec }} />
         </div>

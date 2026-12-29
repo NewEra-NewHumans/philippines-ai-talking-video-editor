@@ -94,3 +94,8 @@ code{background:#0d1020;border:1px solid #2c3350;border-radius:5px;padding:1px 5
 .scrub-bubble{position:absolute;bottom:28px;left:50%;transform:translateX(-50%);background:#fff;color:#111;border-radius:6px;padding:2px 8px;font-size:12px;font-weight:700;white-space:nowrap}
 .scrub-slider{cursor:grab}
 .scrub-slider:active{cursor:grabbing}
+
+.qikou-apply-bar{position:sticky;bottom:0;background:#141a2e;border:1px solid #2c3350;border-radius:10px;padding:10px;margin:10px 0;z-index:3}
+.qikou-apply-dirty{box-shadow:0 0 0 2px #ffd166;animation:qikouPulse 1.2s ease-in-out infinite}
+@keyframes qikouPulse{50%{box-shadow:0 0 0 4px rgba(255,209,102,.35)}}
+.qikou-mark{display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;overflow:hidden}
