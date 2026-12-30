@@ -1,6 +1,8 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('desktop', {
   isElectron: true,
+  // v0.7.6: tell the main process the UI language for dialogs/errors.
+  setUiLang: (lang) => ipcRenderer.invoke('set-ui-lang', lang),
   ffmpegExport: (args) => ipcRenderer.invoke('ffmpeg-export', args),
   ffmpegExportJob: (job) => ipcRenderer.invoke('ffmpeg-export-job', job),
   onFfmpegProgress: (cb) => {

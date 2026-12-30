@@ -30,6 +30,7 @@ const {
   parseLatestRedirectTag, fallbackSummary,
 } = require('./update.cjs');
 const { createSecretStore } = require('./secrets.cjs');
+const { setUiLang, getUiLang, mt, localizeMainError } = require('./i18n.cjs');
 /* Long-task registries, cleaned up on window close / before-quit so no
    progress callback fires into a destroyed webContents. */
 const childProcesses = new Set();
@@ -78,11 +79,18 @@ function senderOk(event) {
   } catch { return false; }
 }
 function handle(channel, fn) {
-  ipcMain.handle(channel, (event, ...args) => {
+  ipcMain.handle(channel, async (event, ...args) => {
     if (!senderOk(event)) throw new Error(`IPC ${channel} rejected: untrusted sender`);
-    return fn(event, ...args);
+    const r = await fn(event, ...args);
+    // v0.7.6: main-process errors follow the renderer's UI language.
+    if (r && typeof r === 'object') {
+      if (typeof r.error === 'string' && r.error) r.error = localizeMainError(r.error);
+      if (typeof r.fallbackReason === 'string' && r.fallbackReason) r.fallbackReason = localizeMainError(r.fallbackReason);
+    }
+    return r;
   });
 }
+handle('set-ui-lang', async (_e, lang) => ({ ok: true, lang: setUiLang(lang) }));
 
 const DATA_DIR = PORTABLE_ROOT ? path.join(PORTABLE_ROOT, 'data') : app.getPath('userData');
 const MODELS_DIR = PORTABLE_ROOT ? path.join(PORTABLE_ROOT, 'models') : path.join(app.getPath('userData'), 'models');
@@ -280,7 +288,7 @@ handle('pick-save-path', async (_e, defaultName) => {
     ? defaultName.replace(/[\\/:*?"<>|\0-\x1f]/g, '_').slice(0, 120) : '';
   const r = await dialog.showSaveDialog({
     defaultPath: safeName && /\.mp4$/i.test(safeName) ? safeName : undefined,
-    filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+    filters: [{ name: mt('dialogMp4Filter'), extensions: ['mp4'] }],
   });
   return r.canceled ? null : r.filePath;
 });
@@ -412,7 +420,7 @@ handle('ffmpeg-export-job', async (event, job) => new Promise((resolve) => {
 handle('pick-output-folder', async () => {
   const r = await dialog.showOpenDialog({
     properties: ['openDirectory', 'createDirectory'],
-    title: 'MP4 output folder',
+    title: mt('dialogOutputFolder'),
   });
   return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
 });
@@ -1015,7 +1023,7 @@ handle('image-gen', async (_e, payload) => {
     localSettings.imageGenOptIn, 'AI image generation');
   if (check) return { ok: false, error: check };
   const apiKey = secretStore.get('imageGen');
-  if (!apiKey) return { ok: false, error: 'No AI image API key is saved （待接入）. Paste your key in Settings — it is stored encrypted by the operating system.' };
+  if (!apiKey) return { ok: false, error: mt('imageNoKey') };
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000)
     return { ok: false, error: 'Invalid image prompt.' };
   const modelName = typeof model === 'string' && model.trim() ? model.trim().slice(0, 200) : 'gpt-image-1';
@@ -1090,7 +1098,7 @@ async function doUpdateCheck() {
   try {
     const { status, headers, bodyText } = await httpsGetUpdateJson(UPDATE_API_URL);
     if (status !== 200) {
-      const info = githubErrorMessage(status, headers);
+      const info = githubErrorMessage(status, headers, getUiLang());
       const tag = await httpsHeadLatestTag();
       const fb = tag && fallbackSummary(tag, app.getVersion(), info.message);
       if (fb) {
@@ -1101,7 +1109,7 @@ async function doUpdateCheck() {
       return { ok: false, error: info.message, rateLimited: info.rateLimited, resetAt: info.resetAt };
     }
     let json;
-    try { json = JSON.parse(bodyText); } catch { return { ok: false, error: 'GitHub 返回了无法解析的更新信息。可打开下载页手动查看。' }; }
+    try { json = JSON.parse(bodyText); } catch { return { ok: false, error: mt('updParseFail') }; }
     const summary = summarizeRelease(json, app.getVersion(), {
       platform: process.platform,
       arch: process.arch,
@@ -1109,12 +1117,12 @@ async function doUpdateCheck() {
       // marker install must also replace manually, never overwrite a running exe.
       portable: process.platform === 'win32' && !!PORTABLE_ROOT,
     });
-    if (!summary) return { ok: false, error: 'GitHub 最新发布版的版本号无法识别。可打开下载页手动查看。' };
+    if (!summary) return { ok: false, error: mt('updVersionUnknown') };
     lastUpdate = summary;
     const { assetUrl, ...publicSummary } = summary;
     return { ok: true, ...publicSummary };
   } catch (e) {
-    const msg = `检查更新失败：无法连接 GitHub（${String(e && e.message || e)}）。请检查网络后重试，或打开下载页。`;
+    const msg = mt('updCheckConnFail', { msg: String(e && e.message || e) });
     const tag = await httpsHeadLatestTag().catch(() => null);
     const fb = tag && fallbackSummary(tag, app.getVersion(), msg);
     if (fb) {
@@ -1131,7 +1139,7 @@ async function doUpdateCheck() {
 handle('update-check', async (_e, opts) => {
   // Only an enum-ish flag is accepted; the URL is fixed in main.
   const manual = !!(opts && opts.manual === true);
-  if (updateBusy) return { ok: false, error: '更新检查/下载正在进行中，请稍候。', manual };
+  if (updateBusy) return { ok: false, error: mt('updBusy'), manual };
   updateBusy = true;
   try { return { ...(await doUpdateCheck()), manual }; }
   finally { updateBusy = false; }
@@ -1156,8 +1164,8 @@ function downloadUpdatePackage(url, dest, expectedSize, onProgress, control, red
     control.abort = () => resolve({ cancelled: true });
     if (control.cancelled) return resolve({ cancelled: true });
     if (!isAllowedUpdateUrl(url))
-      return reject(new Error(`Refusing download from non-allowlisted host: ${(() => { try { return new URL(url).hostname; } catch { return url; } })()}`));
-    if (redirects > 8) return reject(new Error('Too many redirects downloading the update package'));
+      return reject(new Error(mt('updBadHost', { host: (() => { try { return new URL(url).hostname; } catch { return url; } })() })));
+    if (redirects > 8) return reject(new Error(mt('updTooManyRedirects')));
     const part = `${dest}.part`;
     const req = https.get(url, { headers: { 'User-Agent': 'ph-ai-talking-editor' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
@@ -1168,7 +1176,7 @@ function downloadUpdatePackage(url, dest, expectedSize, onProgress, control, red
       }
       if (res.statusCode !== 200) {
         res.resume();
-        return reject(new Error(`下载更新包失败：GitHub 返回 HTTP ${res.statusCode}。可打开下载页手动下载。`));
+        return reject(new Error(mt('updDownloadHttp', { status: res.statusCode })));
       }
       control.res = res;
       const out = fs.createWriteStream(part, { flags: 'w' });
@@ -1182,7 +1190,7 @@ function downloadUpdatePackage(url, dest, expectedSize, onProgress, control, red
         if (received > cap) {
           req.destroy(); out.destroy();
           try { fs.unlinkSync(part); } catch { /* ignore */ }
-          reject(new Error('更新包大小超过发布页标注，已中止并删除。'));
+          reject(new Error(mt('updTooLarge')));
           return;
         }
         onProgress(received);
@@ -1196,13 +1204,13 @@ function downloadUpdatePackage(url, dest, expectedSize, onProgress, control, red
       res.on('error', reject);
     });
     control.req = req;
-    req.setTimeout(120_000, () => req.destroy(new Error('更新包下载停滞（120 秒无数据），已中止。可重试或打开下载页。')));
+    req.setTimeout(120_000, () => req.destroy(new Error(mt('updStalled'))));
     req.on('error', (e) => { if (control.cancelled) resolve({ cancelled: true }); else reject(e); });
   });
 }
 
 handle('update-download', async (event) => {
-  if (updateBusy) return { ok: false, error: '更新检查/下载正在进行中，请稍候。' };
+  if (updateBusy) return { ok: false, error: mt('updBusy') };
   updateBusy = true;
   updateActive = true;
   const control = { cancelled: false, req: null, res: null, out: null, abort: null };
@@ -1214,15 +1222,15 @@ handle('update-download', async (event) => {
       const checked = await doUpdateCheck();
       if (!checked.ok) return checked;
       if (!lastUpdate.updateAvailable)
-        return { ok: false, code: 'up-to-date', error: `已是最新版（v${app.getVersion()}），无需下载。` };
+        return { ok: false, code: 'up-to-date', error: mt('updUpToDate', { version: app.getVersion() }) };
     }
     const { asset, assetUrl } = lastUpdate;
     if (!asset || !assetUrl)
-      return { ok: false, code: 'no-asset', error: '这个平台没有可自动下载的安装包。请打开下载页手动选择对应版本。' };
+      return { ok: false, code: 'no-asset', error: mt('updNoAsset') };
     if (!parseDigest(asset.digest))
-      return { ok: false, code: 'digest-missing', error: '发布页没有提供这个安装包的 SHA256 校验值，无法校验完整性，已拒绝自动安装。请打开下载页手动下载。' };
+      return { ok: false, code: 'digest-missing', error: mt('updDigestMissing') };
     if (!isAllowedUpdateUrl(assetUrl))
-      return { ok: false, code: 'bad-url', error: '更新包下载地址不在 GitHub 白名单内，已拒绝。请打开下载页手动下载。' };
+      return { ok: false, code: 'bad-url', error: mt('updBadUrl') };
 
     const updatesDir = path.join(DATA_DIR, 'updates');
     fs.mkdirSync(updatesDir, { recursive: true });
@@ -1241,17 +1249,17 @@ handle('update-download', async (event) => {
     }, control);
     if (r.cancelled || control.cancelled) {
       try { fs.unlinkSync(`${dest}.part`); } catch { /* ignore */ }
-      return { ok: false, code: 'cancelled', error: '已取消下载更新包。' };
+      return { ok: false, code: 'cancelled', error: mt('updCancelled') };
     }
     send(99, 'verifying');
     if (asset.size > 0 && r.received !== asset.size) {
       try { fs.unlinkSync(r.part); } catch { /* ignore */ }
-      return { ok: false, code: 'size-mismatch', error: `更新包大小不对（得到 ${r.received}，应为 ${asset.size}），已删除。请重试或打开下载页。` };
+      return { ok: false, code: 'size-mismatch', error: mt('updSizeMismatch', { received: r.received, expected: asset.size }) };
     }
     const verdict = verifyDigest(r.sha256, asset.digest);
     if (!verdict.ok) {
       try { fs.unlinkSync(r.part); } catch { /* ignore */ }
-      return { ok: false, code: verdict.reason, error: '更新包 SHA256 校验失败，已删除，未安装。请重试，或打开下载页手动下载。' };
+      return { ok: false, code: verdict.reason, error: mt('updShaFail') };
     }
     fs.renameSync(r.part, dest);
     safeSend(event.sender, 'update-progress', { pct: 100, received: r.received, total: asset.size || r.received, stage: 'done' });
@@ -1261,7 +1269,7 @@ handle('update-download', async (event) => {
       const launchError = await shell.openPath(dest);
       if (launchError) {
         shell.showItemInFolder(dest);
-        return { ok: false, code: 'launch-failed', fileName, error: `安装程序启动失败：${launchError}。更新包已校验并保存在更新文件夹，请手动双击 ${fileName} 安装。` };
+        return { ok: false, code: 'launch-failed', fileName, error: mt('updLaunchFailed', { msg: launchError, file: fileName }) };
       }
       return { ok: true, action: 'installer-launched', kind: asset.kind, fileName };
     }

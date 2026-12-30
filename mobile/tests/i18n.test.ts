@@ -28,7 +28,7 @@ describe('v0.7.2 mobile i18n dictionary completeness', () => {
     expect(translate('en', 'tabCut')).toBe('Pauses');
     expect(translate('fil', 'tabCut')).toBe('Paghinto');
     expect(tFor('fil')('badge', { version: '0.7.2' })).toContain('0.7.2');
-    expect(translate('fil', 'langFil')).toContain('Filipino');
+    expect(translate('fil', 'langFil')).toBe('Tagalog'); // v0.7.6: option named Tagalog
   });
 });
 

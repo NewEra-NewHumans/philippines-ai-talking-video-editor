@@ -552,13 +552,15 @@ export default function App() {
     <div className="app">
       <header>
         <h1>{t('appName')}</h1>
-        <span className="badge">{t('badge', { version: '0.7.3' })}</span>
-        <select aria-label={t('language')} value={lang}
-          onChange={e => setLang(e.target.value as UiLang)}>
-          <option value="zh-CN">{t('langZh')}</option>
-          <option value="en">{t('langEn')}</option>
-          <option value="fil">{t('langFil')}</option>
-        </select>
+        <span className="badge">{t('badge', { version: '0.7.6' })}</span>
+        <label className="lang-switcher" title={t('language')}>🌐
+          <select aria-label={t('language')} title={t('language')} value={lang}
+            onChange={e => setLang(e.target.value as UiLang)}>
+            <option value="zh-CN">{t('langZh')}</option>
+            <option value="en">{t('langEn')}</option>
+            <option value="fil">{t('langFil')}</option>
+          </select>
+        </label>
       </header>
 
       <section className="previewCard"

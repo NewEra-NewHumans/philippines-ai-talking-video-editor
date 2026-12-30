@@ -16,10 +16,10 @@ export const STRINGS = {
   home: { zh: '首页', en: 'Home', fil: 'Home' },
   backHome: { zh: '← 首页', en: '← Home', fil: '← Home' },
   language: { zh: '界面语言', en: 'Interface language', fil: 'Wika ng interface' },
-  langZh: { zh: '简体中文', en: '简体中文 (Simplified Chinese)', fil: '简体中文 (Simplified Chinese)' },
-  langEn: { zh: 'English（英文）', en: 'English', fil: 'English' },
-  langFil: { zh: 'Filipino / Tagalog（菲律宾语）', en: 'Filipino / Tagalog', fil: 'Filipino / Tagalog' },
-  langNote: { zh: '简体中文为默认界面语言，可随时切换为 English 或 Filipino / Tagalog，选择会保存在本机。', en: 'Simplified Chinese is the default interface language; switch to English or Filipino / Tagalog any time — your choice is saved on this device.', fil: 'Simplified Chinese ang default na wika ng interface; puwedeng lumipat sa English o Filipino / Tagalog anumang oras — naka-save ang pinili mo sa device na ito.' },
+  langZh: { zh: '简体中文', en: '简体中文', fil: '简体中文' },
+  langEn: { zh: 'English', en: 'English', fil: 'English' },
+  langFil: { zh: 'Tagalog', en: 'Tagalog', fil: 'Tagalog' },
+  langNote: { zh: '简体中文为默认界面语言，可随时切换为 English 或 Tagalog，选择会保存在本机。', en: 'Simplified Chinese is the default interface language; switch to English or Tagalog any time — your choice is saved on this device.', fil: 'Simplified Chinese ang default na wika ng interface; puwedeng lumipat sa English o Tagalog anumang oras — naka-save ang pinili mo sa device na ito.' },
   asrBadgeLocal: { zh: 'ASR：本地 Whisper（{model}）· {lang}', en: 'ASR: Local Whisper ({model}) · {lang}', fil: 'ASR: Local Whisper ({model}) · {lang}' },
   asrBadgeCloud: { zh: 'ASR：云端 API · {lang}', en: 'ASR: Cloud API · {lang}', fil: 'ASR: Cloud API · {lang}' },
   heroTitle: { zh: '用菲律宾的方式，剪好真人口播视频 🇵🇭', en: 'Talking videos, edited the Filipino way 🇵🇭', fil: 'Mga talking video, in-edit sa paraang Pinoy 🇵🇭' },
@@ -819,6 +819,18 @@ export const STRINGS = {
   asrPromptBtn: { zh: '一键识别字幕', en: 'Transcribe now', fil: 'Mag-transcribe ngayon' },
   asrWordTimesReady: { zh: '词级时间戳已就绪（{n} 词）：切点将对齐词间停顿，字幕逐词高亮。', en: 'Word timings ready ({n} words): cuts align to between-word pauses, subtitles highlight per word.', fil: 'Handa ang word timing ({n} salita): naka-align ang putol sa pagitan ng salita, word-by-word ang highlight.' },
   updateSource: { zh: '更新源：{repo}（你的 GitHub 仓库 Release）', en: 'Update source: {repo} (your GitHub releases)', fil: 'Pinagmulan ng update: {repo} (ang GitHub releases mo)' },
+  // ---- v0.7.6: trilingual completeness audit ----
+  titleNewManual: { zh: '新标题', en: 'New Title', fil: 'Bagong Pamagat' },
+  alignDetailUnsorted: { zh: '顺序错乱：start {start} 早于前一条 {prev}', en: 'Out of order: start {start} is before the previous cue {prev}', fil: 'Wala sa ayos: ang start {start} ay bago ang naunang cue {prev}' },
+  alignDetailEmpty: { zh: '字幕文本为空', en: 'Subtitle text is empty', fil: 'Walang laman ang subtitle text' },
+  alignDetailTooLong: { zh: '时长 {dur} 超过 {max}', en: 'Duration {dur} exceeds {max}', fil: 'Lampas ang tagal na {dur} sa {max}' },
+  alignDetailBeyondTotal: { zh: 'end {end} 超出视频总时长 {total}', en: 'End {end} exceeds the video length {total}', fil: 'Lampas ang end {end} sa haba ng video {total}' },
+  alignDetailTooShort: { zh: '时长 {dur} 短于 {min}，观众来不及读', en: 'Duration {dur} is shorter than {min}; viewers cannot read it in time', fil: 'Mas maikli ang tagal na {dur} sa {min}; hindi ito mababasa ng manonood sa oras' },
+  alignDetailWordOutside: { zh: '{n} 个词的时间落在字幕区间 [{start}, {end}] 之外', en: '{n} word time(s) fall outside the cue range [{start}, {end}]', fil: '{n} word time ang nasa labas ng cue range [{start}, {end}]' },
+  alignDetailOverlap: { zh: '与下一条「{id}」重叠 {sec}，同屏出现两条字幕', en: 'Overlaps the next cue “{id}” by {sec}; two subtitles on screen at once', fil: 'Nag-o-overlap sa susunod na cue “{id}” ng {sec}; dalawang subtitle ang sabay sa screen' },
+  alignDetailGap: { zh: '与下一条「{id}」间隔仅 {sec}，小于 {min}', en: 'Gap to the next cue “{id}” is only {sec}, under {min}', fil: 'Ang agwat sa susunod na cue “{id}” ay {sec} lang, kulang sa {min}' },
+  alignDetailCrowded: { zh: '与「{id}」等非相邻字幕同屏，扎堆显示', en: 'On screen together with non-adjacent cue “{id}” — crowded display', fil: 'Kasabay sa screen ang hindi katabing cue “{id}” — nagsisiksikan ang display' },
+  bgmUntitled: { zh: '未命名音乐', en: 'Untitled', fil: 'Walang pamagat' },
 } as const;
 
 export type I18nKey = keyof typeof STRINGS;
@@ -914,7 +926,13 @@ export function localizeStage(t: TFunc, stage: string): string {
  * never swallowed). In English mode the message passes through unchanged.
  */
 export function localizeError(t: TFunc, lang: UiLang, msg: string): string {
-  if (lang === 'en' || !msg) return msg;
+  if (!msg) return msg;
+  if (lang === 'en') {
+    // Bilingual lib messages ("中文 / English"): keep only the English half.
+    const bi = msg.match(/^[\u4e00-\u9fff][^/]*\/\s*(.+)$/);
+    if (bi) return bi[1];
+    return msg;
+  }
   const fil = lang === 'fil';
   const rules: [RegExp, string, string][] = [
     [/Local Whisper needs the desktop/i, t('localNeedsDesktop'), t('localNeedsDesktop')],
@@ -953,12 +971,76 @@ export function localizeError(t: TFunc, lang: UiLang, msg: string): string {
       'ASR 辅助程序异常退出，详情见桌面版日志。',
       'Biglang huminto ang ASR sidecar; tingnan ang desktop log para sa detalye.'],
     [/Local transcription failed/i, t('localTranscribeFailed'), t('localTranscribeFailed')],
+    // v0.7.6 audit: cloud ASR / AI image / BGM library / export errors that
+    // previously leaked English (or zh+en bilingual) into zh/Tagalog UI.
+    [/Cloud endpoint must be a valid HTTPS URL/i,
+      '云端接口地址必须是有效的 HTTPS 地址（http 仅允许 localhost）——密钥与音频绝不能明文传输。',
+      'Dapat wastong HTTPS URL ang cloud endpoint (http ay para sa localhost lang) — hindi kailanman dapat bumiyahe nang plaintext ang key at audio.'],
+    [/Cloud ASR request failed in the desktop main process/i,
+      '桌面主进程的云端 ASR 请求失败。',
+      'Nabigo ang cloud ASR request sa desktop main process.'],
+    [/AI image generation is off/i,
+      'AI 生图未开启（待接入）。请先在设置中开启并保存你自己的 API 密钥。',
+      'Naka-off ang AI image generation (hindi pa naka-connect). I-on muna ito sa Settings at i-save ang sarili mong API key.'],
+    [/No image API key configured|No AI image API key is saved/i,
+      '尚未配置生图 API 密钥（待接入）。请在设置中粘贴密钥——桌面版由系统加密保存。',
+      'Wala pang naka-configure na image API key (hindi pa naka-connect). I-paste ang key sa Settings — naka-encrypt itong sine-save ng OS sa desktop.'],
+    [/Image endpoint must be a valid https/i,
+      '生图接口地址必须是有效的 https:// 地址。',
+      'Dapat wastong https:// URL ang image endpoint.'],
+    [/Image endpoint must be https/i,
+      '生图接口必须是 https://（http 仅允许 localhost），且不能内嵌凭据。',
+      'Dapat https:// ang image endpoint (http ay para sa localhost lang), walang naka-embed na credential.'],
+    [/Image request failed in the desktop main process/i,
+      '桌面主进程的生图请求失败。',
+      'Nabigo ang image request sa desktop main process.'],
+    [/Image API returned no image/i,
+      '生图接口没有返回图片。',
+      'Walang ibinalik na larawan ang image API.'],
+    [/Image API HTTP (\d+)/i, '', ''],
+    [/不支持的音频格式，仅支持 (.+?) \//,
+      '不支持的音频格式，仅支持 $1。',
+      'Hindi suportadong audio format; $1 lang ang suportado.'],
+    [/文件为空或大小无效/,
+      '文件为空或大小无效。',
+      'Walang laman ang file o hindi wasto ang laki.'],
+    [/文件超过 50MB 上限（当前 (.+?)）/,
+      '文件超过 50MB 上限（当前 $1）。',
+      'Lampas ang file sa 50MB limit (kasalukuyang $1).'],
+    [/本地音乐库不可用/,
+      '本地音乐库不可用：此环境不支持 IndexedDB。',
+      'Hindi available ang local music library: hindi suportado ng environment na ito ang IndexedDB.'],
+    [/本地音乐库被其他页面占用/,
+      '本地音乐库被其他页面占用，请关闭后重试。',
+      'Ginagamit ng ibang page ang local music library; isara ito at subukan ulit.'],
+    [/本地音乐库中未找到该曲目[^:]*: (.+)$/,
+      '本地音乐库中未找到该曲目：$1',
+      'Hindi nakita ang track sa local music library: $1'],
+    [/^no-kept-segments$/,
+      '没有可导出的保留段：请先导入视频，或至少启用一段。',
+      'Walang natira na segment na ie-export: mag-import muna ng video, o i-enable ang kahit isang segment.'],
+    [/^no file path$/,
+      '没有文件路径。',
+      'Walang file path.'],
+    [/^transcode failed$/,
+      '转码失败。',
+      'Nabigo ang transcode.'],
+    [/^no-audio$/,
+      '没有可用的音频。',
+      'Walang available na audio.'],
   ];
   for (const [re, zh, filText] of rules) {
     const m = msg.match(re);
     if (m) {
-      const text = fil ? filText : zh;
-      if (text) return text;
+      let text = fil ? filText : zh;
+      if (text) {
+        m.forEach((g, i) => { if (i > 0) text = text.split(`$${i}`).join(g); });
+        return text;
+      }
+      if (/^Image API HTTP/i.test(msg)) {
+        const detail = msg.replace(/^Image API HTTP \d+\s*:?\s*/i, '');
+        return fil ? `Error sa image API HTTP ${m[1]}${detail ? `: ${detail}` : ''}` : `生图接口错误 HTTP ${m[1]}${detail ? `：${detail}` : ''}`;
+      }
       const detail = msg.replace(/^ASR API error HTTP \d+:\s*/i, '');
       return fil ? `Error sa ASR API HTTP ${m[1]}: ${detail}` : `ASR 接口错误 HTTP ${m[1]}：${detail}`;
     }

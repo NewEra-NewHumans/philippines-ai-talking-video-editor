@@ -1,4 +1,5 @@
 import type { Cue, WordTiming } from './types';
+import { tFor, type UiLang } from './i18n';
 
 /**
  * v0.7.0 功能3「字幕对齐保障」核心模块（纯函数，无副作用）。
@@ -121,7 +122,8 @@ function clampWords(cue: Cue): WordTiming[] | undefined {
  * - unsorted：输入顺序中 start 小于前一条 start。
  * score：100 起扣，权重 overlap/empty=1，其余=0.5，按条数比例折算后取整。
  */
-export function auditCues(cues: Cue[], totalSec?: number): AuditResult {
+export function auditCues(cues: Cue[], totalSec?: number, lang: UiLang = 'zh-CN'): AuditResult {
+  const t = tFor(lang);
   const issues: AlignIssue[] = [];
   const hasTotal = totalSec !== undefined && Number.isFinite(totalSec) && totalSec > 0;
 
@@ -130,25 +132,25 @@ export function auditCues(cues: Cue[], totalSec?: number): AuditResult {
       issues.push({
         cueId: cue.id,
         kind: 'unsorted',
-        detail: `顺序错乱：start ${fmtSec(cue.start)} 早于前一条 ${fmtSec(cues[i - 1].start)}`,
+        detail: t('alignDetailUnsorted', { start: fmtSec(cue.start), prev: fmtSec(cues[i - 1].start) }),
       });
     }
     if (!cue.text || cue.text.trim().length === 0) {
-      issues.push({ cueId: cue.id, kind: 'empty', detail: '字幕文本为空' });
+      issues.push({ cueId: cue.id, kind: 'empty', detail: t('alignDetailEmpty') });
     }
     const dur = cue.end - cue.start;
     const beyondTotal = hasTotal && cue.end > (totalSec as number) + EPS;
     if (dur > ALIGN_MAX_DUR_SEC + EPS || beyondTotal) {
       const parts: string[] = [];
-      if (dur > ALIGN_MAX_DUR_SEC + EPS) parts.push(`时长 ${fmtSec(dur)} 超过 ${fmtSec(ALIGN_MAX_DUR_SEC)}`);
-      if (beyondTotal) parts.push(`end ${fmtSec(cue.end)} 超出视频总时长 ${fmtSec(totalSec as number)}`);
+      if (dur > ALIGN_MAX_DUR_SEC + EPS) parts.push(t('alignDetailTooLong', { dur: fmtSec(dur), max: fmtSec(ALIGN_MAX_DUR_SEC) }));
+      if (beyondTotal) parts.push(t('alignDetailBeyondTotal', { end: fmtSec(cue.end), total: fmtSec(totalSec as number) }));
       issues.push({ cueId: cue.id, kind: 'too-long', detail: parts.join('；') });
     }
     if (dur < ALIGN_MIN_DUR_SEC - EPS) {
       issues.push({
         cueId: cue.id,
         kind: 'too-short',
-        detail: `时长 ${fmtSec(dur)} 短于 ${fmtSec(ALIGN_MIN_DUR_SEC)}，观众来不及读`,
+        detail: t('alignDetailTooShort', { dur: fmtSec(dur), min: fmtSec(ALIGN_MIN_DUR_SEC) }),
       });
     }
     if (cue.words && cue.words.length > 0) {
@@ -159,7 +161,7 @@ export function auditCues(cues: Cue[], totalSec?: number): AuditResult {
         issues.push({
           cueId: cue.id,
           kind: 'word-outside',
-          detail: `${outside.length} 个词的时间落在字幕区间 [${fmtSec(cue.start)}, ${fmtSec(cue.end)}] 之外`,
+          detail: t('alignDetailWordOutside', { n: outside.length, start: fmtSec(cue.start), end: fmtSec(cue.end) }),
         });
       }
     }
@@ -176,14 +178,14 @@ export function auditCues(cues: Cue[], totalSec?: number): AuditResult {
       issues.push({
         cueId: cur.id,
         kind: 'overlap',
-        detail: `与下一条「${next.id}」重叠 ${fmtSec(-gap)}，同屏出现两条字幕`,
+        detail: t('alignDetailOverlap', { id: next.id, sec: fmtSec(-gap) }),
       });
     } else if (gap < ALIGN_MIN_GAP_SEC - EPS) {
       crowdedIds.add(cur.id);
       issues.push({
         cueId: cur.id,
         kind: 'crowded',
-        detail: `与下一条「${next.id}」间隔仅 ${fmtSec(gap)}，小于 ${fmtSec(ALIGN_MIN_GAP_SEC)}`,
+        detail: t('alignDetailGap', { id: next.id, sec: fmtSec(gap), min: fmtSec(ALIGN_MIN_GAP_SEC) }),
       });
     }
   }
@@ -196,7 +198,7 @@ export function auditCues(cues: Cue[], totalSec?: number): AuditResult {
       issues.push({
         cueId: sorted[i].id,
         kind: 'crowded',
-        detail: `与「${sorted[j].id}」等非相邻字幕同屏，扎堆显示`,
+        detail: t('alignDetailCrowded', { id: sorted[j].id }),
       });
       break;
     }

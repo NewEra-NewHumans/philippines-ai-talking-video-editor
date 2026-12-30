@@ -99,3 +99,5 @@ code{background:#0d1020;border:1px solid #2c3350;border-radius:5px;padding:1px 5
 .qikou-apply-dirty{box-shadow:0 0 0 2px #ffd166;animation:qikouPulse 1.2s ease-in-out infinite}
 @keyframes qikouPulse{50%{box-shadow:0 0 0 4px rgba(255,209,102,.35)}}
 .qikou-mark{display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;overflow:hidden}
+.lang-switcher{display:inline-flex;flex-direction:row;align-items:center;gap:4px;font-size:15px;flex-wrap:nowrap;white-space:nowrap}
+.lang-switcher select{font-weight:600}

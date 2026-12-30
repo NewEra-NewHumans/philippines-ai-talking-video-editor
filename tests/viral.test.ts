@@ -102,8 +102,8 @@ describe('P2 AI image API layer (mock, no real key)', () => {
   it('default off; refuses without key / non-https', async () => {
     const s = defaultImageGenSettings();
     expect(s.enabled).toBe(false);
-    await expect(generateImage(s, 'x')).rejects.toThrow(/待接入/);
-    await expect(generateImage({ ...s, enabled: true }, 'x')).rejects.toThrow(/待接入/);
+    await expect(generateImage(s, 'x')).rejects.toThrow(/not connected yet/);
+    await expect(generateImage({ ...s, enabled: true }, 'x')).rejects.toThrow(/not connected yet/);
     await expect(generateImage({ ...s, enabled: true, apiKey: 'k', endpoint: 'http://x' }, 'x'))
       .rejects.toThrow(/https/);
   });

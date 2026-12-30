@@ -12,9 +12,9 @@ export const STRINGS = {
   appName: { zh: '菲律宾AI真人口播剪辑', en: 'Philippines AI Talking Video Editor', fil: 'Philippines AI Talking Video Editor' },
   badge: { zh: '移动版 v{version} · 纯本地', en: 'Mobile v{version} · Local only', fil: 'Mobile v{version} · Lokal lang' },
   language: { zh: '界面语言', en: 'Interface language', fil: 'Wika ng interface' },
-  langZh: { zh: '简体中文', en: '简体中文 (Simplified Chinese)', fil: '简体中文 (Simplified Chinese)' },
-  langEn: { zh: 'English（英文）', en: 'English', fil: 'English' },
-  langFil: { zh: 'Filipino / Tagalog（菲律宾语）', en: 'Filipino / Tagalog', fil: 'Filipino / Tagalog' },
+  langZh: { zh: '简体中文', en: '简体中文', fil: '简体中文' },
+  langEn: { zh: 'English', en: 'English', fil: 'English' },
+  langFil: { zh: 'Tagalog', en: 'Tagalog', fil: 'Tagalog' },
   noVideo: { zh: '还没有视频', en: 'No video yet', fil: 'Wala pang video' },
   noVideoHint: { zh: '导入手机里的口播视频开始剪辑。视频只在本机处理，不上传云端。', en: 'Import a talking video from your phone to start editing. The video is processed only on this device, never uploaded.', fil: 'Mag-import ng talking video mula sa telepono mo para magsimulang mag-edit. Sa device lang na ito pinoproseso ang video, hindi kailanman ina-upload.' },
   importVideo: { zh: '导入视频', en: 'Import video', fil: 'Mag-import ng video' },
@@ -214,6 +214,8 @@ const ERROR_RULES: [RegExp, string, string][] = [
   [/不支持的音频格式，仅支持 (.+)/, 'Unsupported audio format; only $1 are supported.', 'Hindi suportadong audio format; $1 lang ang suportado.'],
   [/文件为空或大小无效/, 'File is empty or has an invalid size.', 'Walang laman ang file o hindi wasto ang laki.'],
   [/文件超过 50MB 上限（当前 (.+)）/, 'File exceeds the 50MB limit (currently $1).', 'Lampas ang file sa 50MB limit (kasalukuyang $1).'],
+  [/此浏览器不支持文件分享/, 'This browser does not support file sharing; use the Save/Download button.', 'Hindi suportado ng browser na ito ang file sharing; gamitin ang Save/Download button.'],
+  [/读取导出文件失败/, 'Failed to read the exported file.', 'Nabigong basahin ang na-export na file.'],
 ];
 
 export function localizeError(lang: UiLang, msg: string): string {

@@ -210,6 +210,7 @@ export async function transcribeCloud(job: CloudJob): Promise<Transcript> {
 /** Desktop bridge exposed by electron/preload.cjs (undefined in browser mode). */
 export interface DesktopBridge {
   isElectron: boolean;
+  setUiLang?: (lang: string) => Promise<any>;
   ffmpegExport?: (args: string[]) => Promise<any>;
   ffmpegExportJob?: (job: { args: string[]; durationSec?: number; jobId?: string;
     uniqueOutput?: boolean;

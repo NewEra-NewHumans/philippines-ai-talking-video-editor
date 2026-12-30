@@ -117,7 +117,7 @@ describe('i18n dictionary completeness', () => {
     }
   });
   it('zh strings contain Chinese (except proper-noun-only labels)', () => {
-    const properNounOnly = new Set(['langEn', 'appNameSub', 'deviceCpu', 'deviceCuda']);
+    const properNounOnly = new Set(['langEn', 'langFil', 'appNameSub', 'deviceCpu', 'deviceCuda']) // langFil='Tagalog' (v0.7.6);
     for (const [key, v] of Object.entries(STRINGS)) {
       if (properNounOnly.has(key)) continue;
       expect(/[\u4e00-\u9fff]/.test(v.zh), `${key} zh should contain Chinese: ${v.zh}`).toBe(true);

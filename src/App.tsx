@@ -262,14 +262,18 @@ export default function App() {
   function setLang(l: UiLang) { setLangState(l); saveUiLang(l); }
   useEffect(() => {
     document.title = `${t('appName')} · ${t('appNameSub')}`;
-    document.documentElement.lang = lang;
+    document.documentElement.lang = lang === 'fil' ? 'tl' : lang;
+    // v0.7.6: main-process dialogs/update errors follow the UI language.
+    desktop?.setUiLang?.(lang)?.catch?.(() => {});
   }, [lang]); // eslint-disable-line react-hooks/exhaustive-deps
   const langSwitcher = (
-    <select aria-label={t('language')} value={lang} onChange={e => setLang(e.target.value as UiLang)}>
-      <option value="zh-CN">{t('langZh')}</option>
-      <option value="en">{t('langEn')}</option>
-      <option value="fil">{t('langFil')}</option>
-    </select>
+    <label className="lang-switcher" title={t('language')}>🌐
+      <select aria-label={t('language')} title={t('language')} value={lang} onChange={e => setLang(e.target.value as UiLang)}>
+        <option value="zh-CN">{t('langZh')}</option>
+        <option value="en">{t('langEn')}</option>
+        <option value="fil">{t('langFil')}</option>
+      </select>
+    </label>
   );
   const [notice, setNotice] = useState('');
   // ---- v0.7.1: safeStorage API keys (desktop) ----
@@ -678,7 +682,7 @@ export default function App() {
       setPlayProblem(false); seek(0);
       setNotice(t('transcodeFixed'));
     } catch (e: any) {
-      setNotice(t('transcodeFailed', { msg: String(e?.message || e).slice(0, 300) }));
+      setNotice(t('transcodeFailed', { msg: localizeError(t, lang, String(e?.message || e)).slice(0, 300) }));
     } finally { setBusy(''); }
   }
   function onTimeUpdate() {
@@ -993,7 +997,7 @@ export default function App() {
   async function uploadUserBgm(files: FileList) {
     for (const f of Array.from(files)) {
       const v = validateBgmFile(f.name, f.size);
-      if (!v.ok) { setNotice(t('bgmSaveFailed', { msg: v.reason || f.name })); continue; }
+      if (!v.ok) { setNotice(t('bgmSaveFailed', { msg: v.reason ? localizeError(t, lang, v.reason) : f.name })); continue; }
       const url = URL.createObjectURL(f); const a = new Audio(url);
       const dur = await new Promise<number>(res => { a.onloadedmetadata = () => res(a.duration || 0); a.onerror = () => res(0); });
       try {
@@ -1004,7 +1008,7 @@ export default function App() {
         setUserBgm(prev => [...prev, { meta, url }]);
         setSounds(prev => [...prev, item]);
         setNotice(t('bgmSaved', { name: meta.name }));
-      } catch (e: any) { setNotice(t('bgmSaveFailed', { msg: String(e?.message || e).slice(0, 120) })); }
+      } catch (e: any) { setNotice(t('bgmSaveFailed', { msg: localizeError(t, lang, String(e?.message || e)).slice(0, 160) })); }
     }
   }
   function useBgmPad(snd: SoundItem) {
@@ -1150,7 +1154,7 @@ export default function App() {
   /* ---- v0.7 subtitle alignment ---- */
   async function runAlignAudit() {
     if (!ed.cues.length) { setNotice(t('alignNoCues')); return; }
-    const audit = auditCues(ed.cues, total || undefined);
+    const audit = auditCues(ed.cues, total || undefined, lang);
     let offsetSec = 0, confidence = 0;
     if (fileRef.current && !ed.cuesTimeline) {
       try {
@@ -1165,7 +1169,7 @@ export default function App() {
     if (!ed.cues.length) { setNotice(t('alignNoCues')); return; }
     const fixed = fixCues(ed.cues, { totalSec: total || undefined });
     patch({ cues: fixed });
-    setAlignAudit({ ...auditCues(fixed, total || undefined), offsetSec: 0, confidence: 0 });
+    setAlignAudit({ ...auditCues(fixed, total || undefined, lang), offsetSec: 0, confidence: 0 });
     setNotice(t('alignFixed', { n: fixed.length }));
   }
   function applyAlignOffset() {
@@ -1232,7 +1236,7 @@ export default function App() {
   async function exportWebM() {
     const v = videoRef.current; if (!v || !ed.clips.length) return;
     if (ed.cues.length) { // v0.7 pre-export alignment check
-      const a = auditCues(ed.cues, total || undefined);
+      const a = auditCues(ed.cues, total || undefined, lang);
       if (a.overlaps || a.crowded) setNotice(t('alignExportWarn',
         { ov: a.overlaps, cr: a.crowded, off: (alignAudit?.offsetSec ?? 0).toFixed(2) }));
     }
@@ -1467,10 +1471,10 @@ export default function App() {
           + (fellBack ? ` ${t('exportHwFallback')}` : '')
           + (skipped.length ? ` ${t('exportSkippedSounds', { names: skipped.join(', ') })}` : ''));
       } else {
-        setNotice(t('exportMp4Failed', { msg: r.error || '' }));
+        setNotice(t('exportMp4Failed', { msg: r.error ? localizeError(t, lang, r.error) : '' }));
       }
     } catch (err) {
-      setNotice(t('exportMp4Failed', { msg: String((err as Error)?.message || err) }));
+      setNotice(t('exportMp4Failed', { msg: localizeError(t, lang, String((err as Error)?.message || err)) }));
     }
     setMp4Busy(false);
   }
@@ -1660,7 +1664,7 @@ export default function App() {
       else patch({ broll: edRef.current.broll.map(x => x.id === item.id ? done : x) });
       setNotice(t('imgGenDone'));
     } catch (e: any) {
-      setNotice(t('imgGenFailed', { msg: String(e?.message || e).slice(0, 140) }));
+      setNotice(t('imgGenFailed', { msg: localizeError(t, lang, String(e?.message || e)).slice(0, 180) }));
     }
     setImgGenBusy('');
   }
@@ -1700,7 +1704,7 @@ export default function App() {
     } catch (e: any) {
       // honest fallback to chroma key
       patchQuiet({ background: { ...edRef.current.background, mode: 'chroma' } });
-      setBgStatus(t('bgAiFailed', { msg: String(e?.message || e).slice(0, 120) }));
+      setBgStatus(t('bgAiFailed', { msg: localizeError(t, lang, String(e?.message || e)).slice(0, 160) }));
     }
   }
   function drawCover(ctx: CanvasRenderingContext2D, src: CanvasImageSource,
@@ -1816,7 +1820,7 @@ export default function App() {
       }
       seek(0); if (wasPlaying) { /* stay paused; user presses play */ }
     } catch (e: any) {
-      setReframeStatus(t('reframeFailed', { msg: String(e?.message || e).slice(0, 120) }));
+      setReframeStatus(t('reframeFailed', { msg: localizeError(t, lang, String(e?.message || e)).slice(0, 160) }));
     }
     setReframeBusy(false);
   }
@@ -1947,7 +1951,7 @@ export default function App() {
       const v = videoRef.current;
       if (v && abModeRef.current === 'processed' && !v.paused) setAb('processed');
     } catch (e: any) {
-      setNotice(t('denoisePreviewFailed', { msg: String(e?.message || e).slice(0, 200) }));
+      setNotice(t('denoisePreviewFailed', { msg: localizeError(t, lang, String(e?.message || e)).slice(0, 240) }));
     }
     setDenoiseRendering(false);
   }
@@ -2439,7 +2443,7 @@ export default function App() {
                     const r = await desktop.modelDownload?.(m.id);
                     setModelProgress(p => ({ ...p, [m.id]: { pct: r?.ok ? 100 : 0, stage: r?.ok ? 'done' : 'error' } }));
                     setModelErrors(p => ({ ...p, [m.id]: r?.ok ? '' : (r?.error || 'unknown error') }));
-                    setNotice(r?.ok ? t('modelDownloadDone', { model: m.id }) : t('modelDownloadFailed', { msg: r?.error || '' }));
+                    setNotice(r?.ok ? t('modelDownloadDone', { model: m.id }) : t('modelDownloadFailed', { msg: r?.error ? localizeError(t, lang, r.error) : '' }));
                     if (r?.ok) setAsr(a => ({ ...a, localModel: m.id }));
                     refreshModels();
                   }}>{st?.partialBytes > 0 ? t('modelResume') : t('modelDownload')}</button>}
@@ -2844,7 +2848,7 @@ export default function App() {
             {userBgm.length === 0 && <p className="muted">{t('bgmEmpty')}</p>}
             {userBgm.map(({ meta, url }) => { const snd = sounds.find(x => x.id === meta.id); return (
               <div key={meta.id} className="list-item">
-                <b>{meta.favorite ? '⭐ ' : ''}{meta.name}</b><br />
+                <b>{meta.favorite ? '⭐ ' : ''}{meta.name.endsWith('/ Untitled') ? t('bgmUntitled') : meta.name}</b><br />
                 <small>{meta.format} · {fmt(meta.duration)}</small>
                 <div className="row">
                   <button onClick={() => audition(url, meta.id)}>{auditionId === meta.id ? t('bgmStop') : `▶ ${t('bgmAudition')}`}</button>
@@ -3119,7 +3123,7 @@ export default function App() {
             <h4>{t('titleCandidates')}</h4>
             <div className="row">
               <button className="primary" onClick={genTitles}>{t('titleGen')}</button>
-              <button onClick={() => placeTitle(lang === 'zh-CN' ? '新标题' : lang === 'fil' ? 'Bagong Pamagat' : 'New Title', 'manual')}>{t('titleManual')}</button>
+              <button onClick={() => placeTitle(t('titleNewManual'), 'manual')}>{t('titleManual')}</button>
             </div>
             <p className="muted">{t('titleAiPending')}</p>
             {titleCands.map((c, i) => <div key={i} className="list-item">

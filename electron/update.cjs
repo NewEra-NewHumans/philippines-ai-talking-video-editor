@@ -196,26 +196,29 @@ function summarizeRelease(json, currentVersion, opts) {
   };
 }
 
-/** Human-readable failure for a GitHub API response, incl. rate-limit reset. */
-function githubErrorMessage(status, headers) {
+/** Human-readable failure for a GitHub API response, incl. rate-limit reset.
+ *  v0.7.6: message follows the UI language (zh-CN default / en / fil). */
+function githubErrorMessage(status, headers, lang) {
+  const { mt, setUiLang } = require('./i18n.cjs');
+  if (lang) setUiLang(lang);
   const h = headers || {};
   const remaining = h['x-ratelimit-remaining'];
   const reset = Number(h['x-ratelimit-reset']);
   const retryAfter = Number(h['retry-after']);
   if ((status === 403 || status === 429) && (String(remaining) === '0' || retryAfter > 0)) {
     let when = '';
-    if (reset > 0) when = `，约 ${new Date(reset * 1000).toLocaleTimeString()} 后重置`;
-    else if (retryAfter > 0) when = `，请约 ${retryAfter} 秒后再试`;
+    if (reset > 0) when = mt('updRateReset', { time: new Date(reset * 1000).toLocaleTimeString() });
+    else if (retryAfter > 0) when = mt('updRateRetry', { sec: retryAfter });
     return {
       rateLimited: true,
       resetAt: reset > 0 ? new Date(reset * 1000).toISOString() : '',
-      message: `GitHub 接口限流（未登录每小时 60 次）${when}。稍后再点「检查更新」，或打开下载页手动查看。`,
+      message: mt('updRateLimited', { when }),
     };
   }
   if (status === 404) {
-    return { rateLimited: false, resetAt: '', message: 'GitHub 上还没有找到正式发布版（404）。可打开下载页确认。' };
+    return { rateLimited: false, resetAt: '', message: mt('updNoRelease') };
   }
-  return { rateLimited: false, resetAt: '', message: `检查更新失败：GitHub 返回 HTTP ${status}。请检查网络后重试，或打开下载页。` };
+  return { rateLimited: false, resetAt: '', message: mt('updCheckHttp', { status }) };
 }
 
 /** Parse the redirect target of github.com/<repo>/releases/latest.

@@ -381,8 +381,8 @@ export async function generateImage(
   /** Desktop: main process makes the request with the safeStorage key. */
   transport?: (req: { endpoint: string; model: string; prompt: string }) => Promise<ImageTransportResult>,
 ): Promise<string> {
-  if (!s.enabled) throw new Error('AI image generation is off （待接入）');
-  if (!transport && !s.apiKey.trim()) throw new Error('No image API key configured （待接入）');
+  if (!s.enabled) throw new Error('AI image generation is off (not connected yet)');
+  if (!transport && !s.apiKey.trim()) throw new Error('No image API key configured (not connected yet)');
   let u: URL;
   try { u = new URL(s.endpoint.trim()); } catch { throw new Error('Image endpoint must be a valid https:// URL'); }
   if (u.username || u.password

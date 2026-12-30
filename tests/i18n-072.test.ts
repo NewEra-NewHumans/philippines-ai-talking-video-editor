@@ -67,7 +67,7 @@ describe('v0.7.2 desktop i18n dictionary completeness', () => {
   it('translates and interpolates in Filipino', () => {
     expect(translate('fil', 'settings')).toBe('Settings');
     expect(translate('fil', 'foundSilences', { n: 3 })).toContain('3');
-    expect(translate('fil', 'langFil')).toContain('Filipino');
+    expect(translate('fil', 'langFil')).toBe('Tagalog'); // v0.7.6: option named Tagalog
     expect(tFor('fil')('exportBtn')).toBe('I-export');
     expect(translate('zh-CN', 'exportBtn')).toBe('导出');
     expect(translate('en', 'exportBtn')).toBe('Export');
