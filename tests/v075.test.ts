@@ -139,6 +139,8 @@ describe('v0.7.5 fast MP4 export', () => {
   it('stream-copy fast path when nothing changes', () => {
     const args = buildMp4ExportCommand({
       ...base, sourceW: 720, sourceH: 1280, sourceDuration: 10,
+      // v0.7.7: 音量稳定 default-on is a change; off restores stream-copy
+      audioFx: { ...defaultAudioFx(), volumeStabilize: false },
       clips: [{ id: 'a', name: '', in: 0, out: 10, transition: 'None', transitionDur: 0 }],
     });
     expect(args.join(' ')).toContain('-c copy');
@@ -185,7 +187,7 @@ describe('v0.7.5 denoise stats + chain allowlist shape', () => {
       denoiseLevel: 'strong', denoiseStrength: 88,
     });
     const allow = new Set(['highpass', 'bandreject', 'afftdn', 'agate',
-      'equalizer', 'acompressor', 'loudnorm', 'alimiter', 'aresample', 'volume']);
+      'equalizer', 'acompressor', 'loudnorm', 'speechnorm', 'alimiter', 'aresample', 'volume']);
     for (const part of chain.split(',')) {
       expect(allow.has(part.split('=')[0])).toBe(true);
     }

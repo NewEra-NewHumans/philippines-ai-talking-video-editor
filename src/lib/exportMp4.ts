@@ -1,5 +1,5 @@
 import type { Aspect, Clip, Cue, TitleItem } from './types';
-import { buildDenoiseFilterChain, type AudioFxSettings } from './audioFx';
+import { buildVoiceFilterChain, type AudioFxSettings } from './audioFx';
 
 /**
  * Desktop FFmpeg MP4 export (v0.7.3 — wired to the Electron main process).
@@ -103,7 +103,7 @@ export function buildMp4ExportCommand(o: Mp4ExportOptions): string[] {
   const zoom = Math.min(1.6, Math.max(1, o.zoom ?? 1));
   if (clips.length === 1 && clips[0].in <= 0.01
     && o.sourceDuration && clips[0].out >= o.sourceDuration - 0.05
-    && !o.assToken && !o.audioFx.enabled && !o.placements.length
+    && !o.assToken && !o.audioFx.enabled && o.audioFx.volumeStabilize === false && !o.placements.length
     && zoom === 1 && o.sourceW === w && o.sourceH === h) {
     return ['ffmpeg', '-y', '-i', o.input, '-map', '0:v:0', '-map', '0:a:0?',
       '-c', 'copy', '-movflags', '+faststart', o.output];
@@ -142,7 +142,7 @@ export function buildMp4ExportCommand(o: Mp4ExportOptions): string[] {
   vchain += '[vout]';
   parts.push(vchain);
 
-  const voice = o.audioFx.enabled ? buildDenoiseFilterChain(o.audioFx) : 'aresample=48000';
+  const voice = buildVoiceFilterChain(o.audioFx); // denoise and/or 音量稳定 (v0.7.7)
   parts.push(`[acat]${voice}[voice]`);
 
   const mixLabels = ['[voice]'];

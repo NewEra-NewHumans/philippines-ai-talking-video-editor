@@ -13,9 +13,10 @@ export interface DenoiseSettings {
   enabled: boolean;
   level: DenoiseLevel;
   strength: number; // 0..100
+  volumeStabilize: boolean; // v0.7.7 音量稳定, default on
 }
 export const defaultDenoise = (): DenoiseSettings => ({
-  enabled: false, level: 'standard', strength: 60,
+  enabled: false, level: 'standard', strength: 60, volumeStabilize: true,
 });
 export function coerceDenoise(raw: unknown): DenoiseSettings {
   const d = defaultDenoise();
@@ -25,6 +26,7 @@ export function coerceDenoise(raw: unknown): DenoiseSettings {
     enabled: !!r.enabled,
     level: r.level === 'light' || r.level === 'strong' ? r.level : 'standard',
     strength: Math.max(0, Math.min(100, Number(r.strength) || d.strength)),
+    volumeStabilize: r.volumeStabilize !== false,
   };
 }
 /** Effective 0..1 strength: level centre nudged by the slider. */
@@ -46,12 +48,14 @@ export function denoiseParams(s: DenoiseSettings): DenoiseParams {
   const k = effectiveStrength(s);
   return {
     highPassHz: 70 + k * 60,
-    gateThresholdDb: -54 + k * 26,
-    gateFloorGain: 0.18 * (1 - k) * (1 - k) + 0.004,
+    // v0.7.7: lowered gate threshold (old -38 dBFS at standard sat
+    // inside quiet speech and pushed it down = 忽高忽低), gentler comp.
+    gateThresholdDb: -60 + k * 18,
+    gateFloorGain: 0.25 * (1 - k) * (1 - k) + 0.02,
     shelfCutDb: -3 - k * 9,
     presenceDb: 1 + k * 3.5,
-    compThresholdDb: -16 - k * 10,
-    compRatio: 2 + k * 3,
+    compThresholdDb: -16 - k * 8,
+    compRatio: 1.8 + k * 1.7,
   };
 }
 
@@ -83,16 +87,20 @@ export function buildDenoiseChain(ctx: BaseAudioContext, initial: DenoiseSetting
   const deEss = ctx.createBiquadFilter();
   deEss.type = 'peaking'; deEss.frequency.value = 6500; deEss.Q.value = 1.6; deEss.gain.value = -3;
   const comp = ctx.createDynamicsCompressor();
-  comp.attack.value = 0.004; comp.release.value = 0.18; comp.knee.value = 12;
+  comp.attack.value = 0.03; comp.release.value = 0.4; comp.knee.value = 12;
+  const agc = ctx.createGain(); // v0.7.7 slow sentence leveling
   const output = ctx.createGain(); output.gain.value = 0.95;
   let node: AudioNode = input;
   node.connect(hp); node = hp;
   for (const n of notches) { node.connect(n); node = n; }
   node.connect(gate);
   gate.connect(shelf); gate.connect(analyser);
-  shelf.connect(presence); presence.connect(deEss); deEss.connect(comp); comp.connect(output);
+  shelf.connect(presence); presence.connect(deEss); deEss.connect(comp); comp.connect(agc); agc.connect(output);
 
   let params = denoiseParams(initial);
+  let stabilize = initial.volumeStabilize !== false;
+  let denoiseOn = initial.enabled;
+  let slowSpeechDb = NaN;
   let raf = 0; let disposed = false;
   const buf = new Float32Array(analyser.fftSize);
   const gateLoop = () => {
@@ -101,16 +109,27 @@ export function buildDenoiseChain(ctx: BaseAudioContext, initial: DenoiseSetting
     // v0.7.5 downward expander (same as desktop): gain scales with
     // level above threshold so noise under quiet speech also drops;
     // an on/off gate sounded identical in A/B during speech.
-    const over = rmsDb(buf) - params.gateThresholdDb;
-    const target = over >= 12 ? 1
+    const db = rmsDb(buf);
+    const over = db - params.gateThresholdDb;
+    const target = !denoiseOn ? 1
+      : over >= 18 ? 1
       : over <= 0 ? params.gateFloorGain
-      : params.gateFloorGain + (1 - params.gateFloorGain) * Math.pow(over / 12, 1.6);
-    gate.gain.setTargetAtTime(target, ctx.currentTime, over > 0 ? 0.004 : 0.06);
+      : params.gateFloorGain + (1 - params.gateFloorGain) * (over / 18);
+    gate.gain.setTargetAtTime(target, ctx.currentTime, over > 0 ? 0.03 : 0.3);
+    if (stabilize && db > params.gateThresholdDb + 6 && isFinite(db)) {
+      slowSpeechDb = isFinite(slowSpeechDb)
+        ? slowSpeechDb + (db - slowSpeechDb) * 0.014 : db;
+      const gainDb = Math.max(-10, Math.min(10, -19 - slowSpeechDb));
+      agc.gain.setTargetAtTime(Math.pow(10, gainDb / 20), ctx.currentTime, 0.8);
+    }
     raf = requestAnimationFrame(gateLoop);
   };
   gateLoop();
   const setSettings = (s: DenoiseSettings) => {
     params = denoiseParams(s);
+    stabilize = s.volumeStabilize !== false;
+    denoiseOn = s.enabled;
+    if (!stabilize) agc.gain.setTargetAtTime(1, ctx.currentTime, 0.05);
     hp.frequency.value = params.highPassHz;
     shelf.gain.value = params.shelfCutDb;
     presence.gain.value = params.presenceDb;

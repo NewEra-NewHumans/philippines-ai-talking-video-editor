@@ -22,12 +22,13 @@ export interface AudioFxSettings {
   bgmDucking: number;        // 0..1 duck amount for background-music sounds
   denoiseLevel: DenoiseLevel; // v0.7.3 强力净化档位
   denoiseStrength: number;    // 0..100 fine strength within the level
+  volumeStabilize: boolean;   // v0.7.7 音量稳定 (default on): sentence leveling
 }
 export const defaultAudioFx = (): AudioFxSettings => ({
   enabled: false, highPass: true, humNotch: 0, noiseReduction: 0.4,
   voicePreset: 'clear', compressor: 0.4, deEsser: 0.3,
   normalize: false, targetLoudnessDb: -16, bgmDucking: 0.5,
-  denoiseLevel: 'standard', denoiseStrength: 60,
+  denoiseLevel: 'standard', denoiseStrength: 60, volumeStabilize: true,
 });
 /** Coerce untrusted/legacy audioFx JSON (old projects lack denoise fields). */
 export function coerceAudioFx(raw: any): AudioFxSettings {
@@ -48,6 +49,9 @@ export function coerceAudioFx(raw: any): AudioFxSettings {
     bgmDucking: num(raw.bgmDucking, d.bgmDucking, 0, 1),
     denoiseLevel: ['light', 'standard', 'strong'].includes(raw.denoiseLevel) ? raw.denoiseLevel : d.denoiseLevel,
     denoiseStrength: Math.round(num(raw.denoiseStrength, d.denoiseStrength, 0, 100)),
+    // Default ON even for old projects: Maria reported 忽高忽低 after
+    // 气口 cuts; only an explicit false turns leveling off.
+    volumeStabilize: raw.volumeStabilize !== false,
   };
 }
 
@@ -87,14 +91,18 @@ export function audioParams(s: AudioFxSettings): AudioParams {
     highPassHz: s.highPass ? dp.highPassHz : 10,
     notchHz: s.humNotch === 50 || s.humNotch === 60 ? s.humNotch : null,
     // stronger reduction = gate opens only for louder signal, closes deeper
-    gateThresholdDb: -54 + nr * 26,          // -54 .. -28 dBFS (stronger gate)
-    gateFloorGain: 0.18 * (1 - nr) * (1 - nr) + 0.004, // deep floor at strong
+    // v0.7.7: threshold lowered ~8 dB. The old -38 dBFS (standard) sat
+    // inside quiet speech, so the expander pushed quiet sentences down
+    // a further ~4 dB while loud ones passed untouched (measured
+    // sentence spread 13.6 -> 17.1 dB; strong 37.5 dB) = 忽高忽低.
+    gateThresholdDb: -60 + nr * 18,          // -60 .. -42 dBFS
+    gateFloorGain: 0.25 * (1 - nr) * (1 - nr) + 0.02,
     shelfCutDb: -nr * 14,
     eq: EQ_PRESETS[s.voicePreset] || [],
-    compThresholdDb: -12 - comp * 18,        // -12 .. -30
-    compRatio: 1 + comp * 7,                 // 1 .. 8
-    compAttack: 0.003 + (1 - comp) * 0.01,
-    compRelease: 0.18 + comp * 0.15,
+    compThresholdDb: -14 - comp * 14,        // -14 .. -28
+    compRatio: 1 + comp * 4,                 // 1 .. 5 (gentler, v0.7.7)
+    compAttack: 0.02 + (1 - comp) * 0.02,    // slow attack: no syllable pumping
+    compRelease: 0.35 + comp * 0.25,
     deEsserDb: -Math.min(1, Math.max(0, s.deEsser)) * 7,
   };
 }
@@ -117,11 +125,30 @@ export const dbToGain = (db: number) => Math.pow(10, db / 20);
 /** BGM gain multiplier while voice is present (ducking amount 0..1). Pure. */
 export const duckGain = (amount: number) => 1 - Math.min(1, Math.max(0, amount)) * 0.75;
 
+/** Downward-expander gain for a window level. v0.7.7: 18 dB span,
+ *  linear curve (was 12 dB / pow 1.6, which rode quiet speech). Pure. */
+export function gateGainForDb(db: number, thresholdDb: number, floorGain: number): number {
+  const over = db - thresholdDb;
+  if (over >= 18) return 1;
+  if (over <= 0) return floorGain;
+  return floorGain + (1 - floorGain) * (over / 18);
+}
+/** Slow AGC gain (dB) toward the speech RMS target, clamped ±10 dB. Pure. */
+export function agcGainDbFor(slowSpeechDb: number, targetDb: number): number {
+  if (!isFinite(slowSpeechDb)) return 0;
+  return Math.max(-10, Math.min(10, targetDb - slowSpeechDb));
+}
+/** A/B loudness-align gain for the original side, clamped ±12 dB. Pure. */
+export function abAlignGainDb(beforeMeanDb: number, afterMeanDb: number): number {
+  if (!isFinite(beforeMeanDb) || !isFinite(afterMeanDb)) return 0;
+  return Math.max(-12, Math.min(12, afterMeanDb - beforeMeanDb));
+}
+
 /* ---------------- Web Audio chain ---------------- */
 export interface AudioChain {
   input: GainNode;
   output: GainNode;
-  setSettings: (s: AudioFxSettings, normGainDb: number) => void;
+  setSettings: (s: AudioFxSettings, normGainDb: number, alignGainDb?: number) => void;
   /** Ramp output gain (preview jump fade / anti-click). */
   setOutputGain: (gain: number, rampSec?: number) => void;
   dispose: () => void;
@@ -131,9 +158,9 @@ export interface AudioChain {
  *  noiseDb = 10th-percentile window (room noise), loudDb = 90th
  *  percentile (speech peaks), meanDb = overall RMS. Used for the
  *  denoise A/B before/after numbers in the panel. */
-export interface NoiseStats { noiseDb: number; loudDb: number; meanDb: number }
+export interface NoiseStats { noiseDb: number; loudDb: number; meanDb: number; spreadDb: number }
 export function measureNoiseStats(samples: Float32Array, sampleRate: number): NoiseStats {
-  if (!samples.length || sampleRate <= 0) return { noiseDb: -90, loudDb: -90, meanDb: -90 };
+  if (!samples.length || sampleRate <= 0) return { noiseDb: -90, loudDb: -90, meanDb: -90, spreadDb: 0 };
   const win = Math.max(1, Math.floor(sampleRate * 0.05));
   const levels: number[] = [];
   let total = 0;
@@ -148,9 +175,24 @@ export function measureNoiseStats(samples: Float32Array, sampleRate: number): No
   levels.sort((a, b) => a - b);
   const pct = (q: number) => levels[Math.min(levels.length - 1, Math.floor(levels.length * q))];
   const meanRms = Math.sqrt(total / samples.length);
+  // Sentence-level spread: 1 s window RMS, active windows only
+  // (> -45 dB), p90-p10. This is the 忽高忽低 number shown in the panel.
+  const secWin = Math.max(1, Math.floor(sampleRate));
+  const secLevels: number[] = [];
+  for (let i = 0; i + secWin <= samples.length; i += secWin) {
+    let sum = 0;
+    for (let j = 0; j < secWin; j++) sum += samples[i + j] * samples[i + j];
+    const rms = Math.sqrt(sum / secWin);
+    const db = rms <= 0 ? -90 : 20 * Math.log10(rms);
+    if (db > -45) secLevels.push(db);
+  }
+  secLevels.sort((a, b) => a - b);
+  const spct = (q: number) => secLevels.length
+    ? secLevels[Math.min(secLevels.length - 1, Math.floor(secLevels.length * q))] : 0;
   return {
     noiseDb: pct(0.1), loudDb: pct(0.9),
     meanDb: meanRms <= 0 ? -90 : Math.max(-90, 20 * Math.log10(meanRms)),
+    spreadDb: secLevels.length > 1 ? Math.max(0, spct(0.9) - spct(0.1)) : 0,
   };
 }
 /**
@@ -170,15 +212,22 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
   const eqNodes = [0, 1, 2, 3].map(() => { const f = ctx.createBiquadFilter(); f.type = 'peaking'; return f; });
   const deEss = ctx.createBiquadFilter(); deEss.type = 'peaking'; deEss.frequency.value = 6500; deEss.Q.value = 1.6;
   const comp = ctx.createDynamicsCompressor();
+  const agc = ctx.createGain();   // v0.7.7 slow sentence-leveling gain
   const norm = ctx.createGain();
   const output = ctx.createGain();
   input.connect(hp); hp.connect(notch); notch.connect(notch2); notch2.connect(notch3); notch3.connect(gate);
   gate.connect(shelf); gate.connect(analyser);
   let node: AudioNode = shelf;
   for (const f of eqNodes) { node.connect(f); node = f; }
-  node.connect(deEss); deEss.connect(comp); comp.connect(norm); norm.connect(output);
+  node.connect(deEss); deEss.connect(comp); comp.connect(agc); agc.connect(norm); norm.connect(output);
 
   let params = audioParams(initial);
+  // Mode: denoise (enabled) / stabilize-only / bypass (A/B original).
+  let mode: 'denoise' | 'stabilize' | 'bypass' =
+    initial.enabled ? 'denoise' : initial.volumeStabilize ? 'stabilize' : 'bypass';
+  let agcTargetDb = (initial.targetLoudnessDb ?? -16) - 3;
+  let stabilize = initial.volumeStabilize !== false;
+  let slowSpeechDb = NaN;
   let raf = 0; let disposed = false;
   const buf = new Float32Array(analyser.fftSize);
   const gateLoop = () => {
@@ -191,17 +240,62 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     // Now gain scales with level above the threshold: loud speech = 1,
     // quiet speech/pauses are pulled down toward the floor, so room
     // noise drops audibly even between syllables.
-    const over = db - params.gateThresholdDb;
-    const target = over >= 12 ? 1
-      : over <= 0 ? params.gateFloorGain
-      : params.gateFloorGain + (1 - params.gateFloorGain) * Math.pow(over / 12, 1.6);
-    gate.gain.setTargetAtTime(target, ctx.currentTime, over > 0 ? 0.004 : 0.06);
+    // v0.7.7: gentler expander (18 dB span, linear, slow release).
+    // The v0.7.5 curve (12 dB, pow 1.6, 4 ms attack) rode quiet
+    // sentences down and pumped between syllables.
+    const target = mode === 'denoise'
+      ? gateGainForDb(db, params.gateThresholdDb, params.gateFloorGain) : 1;
+    gate.gain.setTargetAtTime(target, ctx.currentTime,
+      db > params.gateThresholdDb ? 0.03 : 0.3);
+    // Slow AGC (音量稳定): track speech RMS with a ~1.2 s time constant
+    // and ride gain toward the target with a ~0.8 s constant, so whole
+    // sentences level out without syllable-rate pumping. Pauses do not
+    // update the estimate, so room noise is not chased upward.
+    if (stabilize && mode !== 'bypass' && db > params.gateThresholdDb + 6 && isFinite(db)) {
+      slowSpeechDb = isFinite(slowSpeechDb)
+        ? slowSpeechDb + (db - slowSpeechDb) * 0.014 : db;
+      agc.gain.setTargetAtTime(dbToGain(agcGainDbFor(slowSpeechDb, agcTargetDb)),
+        ctx.currentTime, 0.8);
+    }
     raf = requestAnimationFrame(gateLoop);
   };
   gateLoop();
 
-  const setSettings = (s: AudioFxSettings, normGainDb: number) => {
+  const setSettings = (s: AudioFxSettings, normGainDb: number, alignGainDb = 0) => {
     params = audioParams(s);
+    mode = s.enabled ? 'denoise' : s.volumeStabilize ? 'stabilize' : 'bypass';
+    agcTargetDb = (s.targetLoudnessDb ?? -16) - 3;
+    stabilize = s.volumeStabilize !== false;
+    if (mode === 'bypass') {
+      // A/B original: neutral chain + loudness-align gain so 原声 and
+      // 处理后 compare at the same loudness (v0.7.7).
+      hp.frequency.value = 10;
+      notch.gain.value = 0; notch2.gain.value = 0; notch3.gain.value = 0;
+      shelf.gain.value = 0;
+      eqNodes.forEach(f => { f.gain.value = 0; });
+      deEss.gain.value = 0;
+      comp.threshold.value = 0; comp.ratio.value = 1;
+      agc.gain.setTargetAtTime(1, ctx.currentTime, 0.05);
+      norm.gain.value = dbToGain(Math.max(-12, Math.min(12, alignGainDb)));
+      return;
+    }
+    if (mode === 'stabilize') {
+      // Leveling only: no gate/EQ colour, gentle comp + slow AGC.
+      hp.frequency.value = s.highPass ? 80 : 10;
+      notch.frequency.value = params.notchHz ?? 50;
+      notch.gain.value = params.notchHz ? -38 : 0;
+      notch2.frequency.value = (params.notchHz ?? 50) * 2;
+      notch2.gain.value = params.notchHz ? -30 : 0;
+      notch3.frequency.value = (params.notchHz ?? 50) * 3;
+      notch3.gain.value = params.notchHz ? -24 : 0;
+      shelf.gain.value = 0;
+      eqNodes.forEach(f => { f.gain.value = 0; });
+      deEss.gain.value = 0;
+      comp.threshold.value = -18; comp.ratio.value = 2;
+      comp.attack.value = 0.03; comp.release.value = 0.4;
+      norm.gain.value = 1;
+      return;
+    }
     hp.frequency.value = params.highPassHz;
     notch.frequency.value = params.notchHz ?? 50;
     notch.gain.value = params.notchHz ? -38 : 0;
@@ -221,7 +315,8 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     comp.ratio.value = params.compRatio;
     comp.attack.value = params.compAttack;
     comp.release.value = params.compRelease;
-    norm.gain.value = s.normalize ? dbToGain(normGainDb) : 1;
+    if (!s.volumeStabilize) agc.gain.setTargetAtTime(1, ctx.currentTime, 0.05);
+    norm.gain.value = s.normalize && !s.volumeStabilize ? dbToGain(normGainDb) : 1;
   };
   setSettings(initial, 0);
   return {
@@ -229,7 +324,7 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
     setOutputGain: (gain: number, rampSec = 0.03) => {
       try {
         output.gain.cancelScheduledValues(ctx.currentTime);
-        output.gain.setTargetAtTime(Math.max(0, Math.min(1, gain)), ctx.currentTime, Math.max(0.005, rampSec / 3));
+        output.gain.setTargetAtTime(Math.max(0, Math.min(4, gain)), ctx.currentTime, Math.max(0.005, rampSec / 3));
       } catch { /* noop */ }
     },
     dispose: () => { disposed = true; cancelAnimationFrame(raf); try { input.disconnect(); output.disconnect(); } catch { /* noop */ } },
@@ -240,7 +335,7 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
  * Desktop export runs this as a real FFmpeg filter chain (bundled
  * ffmpeg-static): highpass → 50/60Hz hum notches (fundamental + harmonics)
  * → afftdn spectral denoise (noise tracking) → agate noise gate → voice
- * EQ → acompressor → loudnorm (≈-16 LUFS) → alimiter (anti-clipping).
+ * EQ → acompressor → speechnorm 音量稳定 → alimiter (anti-clipping).
  * Filter/option names verified against `ffmpeg -h filter=afftdn|agate|
  * loudnorm|alimiter|acompressor|highpass|bandreject|equalizer` (system
  * ffmpeg 9.1 and bundled ffmpeg-static 6.0 both expose them).
@@ -272,14 +367,18 @@ export function denoiseParams(s: Pick<AudioFxSettings, 'denoiseLevel' | 'denoise
   return {
     strength01,
     highPassHz: Math.round(70 + k * 50),                    // 70..120 Hz
-    afftdnNr: Math.round((8 + k * 26) * 10) / 10,           // 8..34
+    afftdnNr: Math.round((8 + k * 20) * 10) / 10,           // 8..28 (v0.7.7 cap: nr>28 ate quiet sentences, spread 6.8->2.9 dB at standard)
     afftdnNf: Math.round(-46 + k * 24),                     // -39..-24 (measured sweep: nf must approach the room noise level)
     afftdnRf: Math.round(-50 + k * 12),                     // -50..-38
-    gateThreshold: Math.round(Math.pow(10, (-42 + k * 16) / 20) * 10000) / 10000, // -42..-26 dBFS
+    // v0.7.7 gentler gate/comp: old threshold -32 dBFS + ratio 5.6 +
+    // 5 ms attack chopped quiet sentence tails; comp makeup 1.4 with
+    // 8/220 ms pumped. afftdn already removes steady noise, so the
+    // gate only needs to tidy pauses.
+    gateThreshold: Math.round(Math.pow(10, (-46 + k * 14) / 20) * 10000) / 10000, // -46..-32 dBFS
     gateRange: Math.round((0.12 - k * 0.1) * 1000) / 1000,  // 0.12..0.02 floor
-    gateRatio: Math.round((2 + k * 6) * 10) / 10,           // 2..8
-    compThreshold: Math.round(Math.pow(10, (-24 + k * 8) / 20) * 10000) / 10000,
-    compRatio: Math.round((2 + k * 3) * 10) / 10,           // 2..5
+    gateRatio: Math.round((1.8 + k * 2.2) * 10) / 10,       // 1.8..4
+    compThreshold: Math.round(Math.pow(10, (-26 + k * 6) / 20) * 10000) / 10000,
+    compRatio: Math.round((1.8 + k * 1.7) * 10) / 10,       // 1.8..3.5
     loudnormI: Math.min(-8, Math.max(-24, s.targetLoudnessDb ?? -16)),
   };
 }
@@ -295,7 +394,7 @@ export function buildDenoiseFilterChain(s: AudioFxSettings): string {
   }
   // tn=0 measured: track_noise=1 defeats nf on ffmpeg 6.0 (noise unchanged)
   parts.push(`afftdn=nr=${p.afftdnNr}:nf=${p.afftdnNf}:rf=${p.afftdnRf}:tn=0:ad=0.7`);
-  parts.push(`agate=threshold=${p.gateThreshold}:ratio=${p.gateRatio}:attack=5:release=180:range=${p.gateRange}:detection=rms`);
+  parts.push(`agate=threshold=${p.gateThreshold}:ratio=${p.gateRatio}:attack=20:release=350:range=${p.gateRange}:detection=rms`);
   // voice EQ: cut mud, presence lift, gentle air (preset-scaled)
   const eqScale = s.voicePreset === 'none' ? 0 : 1;
   if (eqScale) {
@@ -304,9 +403,35 @@ export function buildDenoiseFilterChain(s: AudioFxSettings): string {
     parts.push(`equalizer=f=6500:width_type=q:width=1.6:g=${(-Math.min(1, Math.max(0, s.deEsser)) * 5).toFixed(1)}`);
     parts.push('equalizer=f=9000:width_type=q:width=0.7:g=1.5');
   }
-  parts.push(`acompressor=threshold=${p.compThreshold}:ratio=${p.compRatio}:attack=8:release=220:knee=2.8:makeup=1.4`);
-  if (s.normalize) parts.push(`loudnorm=I=${p.loudnormI}:TP=-1.5:LRA=11`);
-  parts.push('alimiter=limit=0.89:attack=5:release=60:level=false');
+  parts.push(`acompressor=threshold=${p.compThreshold}:ratio=${p.compRatio}:attack=30:release=400:knee=6:makeup=1`);
+  // v0.7.7 音量稳定: speechnorm levels whole sentences (measured on a
+  // 6-sentence sample, sentence RMS spread 6.8 -> 3.8 dB, pause noise
+  // still -62 dB). Single-pass loudnorm is DYNAMIC: its gain depends
+  // on history (same-level sentences got +15.3 vs +9.6 dB), which is
+  // exactly the 忽高忽低 Maria reported, so it is gone from the chain.
+  if (s.volumeStabilize !== false) parts.push('speechnorm=e=12:r=0.0001:l=1', 'volume=-2dB');
+  else if (s.normalize) parts.push('speechnorm=e=6.25:r=0.0001:l=1', 'volume=-1dB');
+  parts.push('alimiter=limit=0.89:attack=5:release=80:level=false');
+  parts.push('aresample=48000');
+  return parts.join(',');
+}
+
+/** Voice chain for MP4/batch export + denoise preview render. Pure.
+ *  Denoise applied -> full chain; otherwise 音量稳定 alone (default on)
+ *  still levels sentences after 气口 cuts; both off -> plain resample. */
+export function buildVoiceFilterChain(s: AudioFxSettings): string {
+  if (s.enabled) return buildDenoiseFilterChain(s);
+  if (s.volumeStabilize === false) return 'aresample=48000';
+  const parts = ['highpass=f=80:poles=2'];
+  if (s.humNotch === 50 || s.humNotch === 60) {
+    for (const mult of [1, 2, 3, 4])
+      parts.push(`bandreject=f=${s.humNotch * mult}:width_type=q:width=28`);
+  }
+  // Light spectral tidy first so speechnorm does not lift pause hiss
+  // (measured pause noise -25 dB without it, -36 dB with it).
+  parts.push('afftdn=nr=8:nf=-42:rf=-48:tn=0:ad=0.7');
+  parts.push('speechnorm=e=8:r=0.0001:l=1', 'volume=-3dB');
+  parts.push('alimiter=limit=0.89:attack=5:release=80:level=false');
   parts.push('aresample=48000');
   return parts.join(',');
 }

@@ -139,8 +139,8 @@ describe('audio param mapping', () => {
   });
   it('compressor amount maps to threshold/ratio', () => {
     const p = audioParams({ ...defaultAudioFx(), compressor: 1 });
-    expect(p.compRatio).toBe(8);
-    expect(p.compThresholdDb).toBe(-30);
+    expect(p.compRatio).toBe(5); // v0.7.7 gentler
+    expect(p.compThresholdDb).toBe(-28); // v0.7.7
   });
   it('loudness measure + normalization gain clamp', () => {
     const quiet = new Float32Array(16000).fill(0.01); // ≈ -40 dBFS RMS

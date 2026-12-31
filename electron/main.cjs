@@ -504,7 +504,7 @@ handle('delete-staged-input', async (_e, filePath) => {
    accepts an allowlist of audio filter names with plain numeric/keyword
    options (no file-reading filters, no graph escapes). */
 const DENOISE_FILTER_ALLOW = new Set(['highpass', 'bandreject', 'afftdn', 'agate',
-  'equalizer', 'acompressor', 'loudnorm', 'alimiter', 'aresample', 'volume']);
+  'equalizer', 'acompressor', 'loudnorm', 'speechnorm', 'alimiter', 'aresample', 'volume']);
 function validateDenoiseChain(chain) {
   if (typeof chain !== 'string' || !chain || chain.length > 4000) return 'Invalid denoise chain.';
   if (/[\[\];'"\\]/.test(chain)) return 'Invalid denoise chain.';

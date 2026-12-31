@@ -42,7 +42,7 @@ describe('denoise params + FFmpeg chain', () => {
       denoiseLevel: 'strong', denoiseStrength: 90,
     });
     for (const f of ['highpass', 'bandreject', 'afftdn', 'agate', 'equalizer',
-      'acompressor', 'loudnorm', 'alimiter']) {
+      'acompressor', 'speechnorm', 'alimiter']) {
       expect(chain).toContain(f);
     }
     // 50Hz fundamental + harmonics notched; 60Hz selectable likewise
@@ -54,7 +54,7 @@ describe('denoise params + FFmpeg chain', () => {
     });
     expect(chain60).toContain('f=60');
     expect(chain60).toContain('f=240');
-    expect(chain).toContain('I=-16');
+    expect(chain).not.toContain('loudnorm'); // v0.7.7 dynamic loudnorm removed
   });
   it('coerceAudioFx tolerates old projects without denoise fields', () => {
     const old = coerceAudioFx({ enabled: true, noiseReduction: 0.5 });

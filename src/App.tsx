@@ -45,7 +45,7 @@ import { sanitizeEditable } from './lib/projectImport';
 import { newStallState, stallTick, type StallState } from './lib/playback';
 import {
   defaultAudioFx, coerceAudioFx, buildAudioChain, measureRmsDb, normalizationGainDb, duckGain,
-  buildDenoiseFilterChain, measureNoiseStats, denoiseParams, type NoiseStats,
+  buildDenoiseFilterChain, measureNoiseStats, denoiseParams, abAlignGainDb, type NoiseStats,
   type AudioFxSettings, type AudioChain,
 } from './lib/audioFx';
 import {
@@ -1249,7 +1249,7 @@ export default function App() {
       const graph = ensureAudioGraph(true, true);
       if (!graph) throw new Error('no-audio');
       const dest = graph.ctx.createMediaStreamDestination();
-      if (ed.audioFx.enabled) graph.chain.output.connect(dest);
+      if (ed.audioFx.enabled || ed.audioFx.volumeStabilize) graph.chain.output.connect(dest);
       else mediaSrcRef.current!.connect(dest);
       dest.stream.getAudioTracks().forEach(tr => stream.addTrack(tr));
       // BGM pad + placed SFX mixed in (ducked under voice like preview)
@@ -1839,13 +1839,21 @@ export default function App() {
   const [denoiseStats, setDenoiseStats] = useState<{ before: NoiseStats; after: NoiseStats; measured: boolean } | null>(null);
   const [denoiseRendering, setDenoiseRendering] = useState(false);
   const abModeRef = useRef(abMode); abModeRef.current = abMode;
+  const denoiseStatsRef = useRef(denoiseStats); denoiseStatsRef.current = denoiseStats;
   const audioDraftRef = useRef(audioDraft); audioDraftRef.current = audioDraft;
   const audioDirty = isDirty(audioDraft, ed.audioFx);
   /** Effective preview settings: draft through the chain, or dry original. */
   function previewFx(): AudioFxSettings {
-    return abModeRef.current === 'processed'
+    if (abModeRef.current !== 'processed')
+      // A/B 原声: bypass + loudness-align gain (see ensureAudioGraph).
+      return { ...audioDraftRef.current, enabled: false, volumeStabilize: false };
+    // Audition the draft while editing it; otherwise preview exactly
+    // what export does with the applied settings (denoise and/or
+    // 音量稳定), not a forced denoise draft (v0.7.7).
+    const applied = edRef.current.audioFx;
+    return isDirty(audioDraftRef.current, applied) || applied.enabled
       ? { ...audioDraftRef.current, enabled: true }
-      : { ...audioDraftRef.current, enabled: false };
+      : applied;
   }
   function ensureAudioGraph(force = false, useApplied = false): { ctx: AudioContext; chain: AudioChain } | null {
     const v = videoRef.current;
@@ -1854,7 +1862,7 @@ export default function App() {
     // Default preview is direct/native audio: never hijack the element into
     // WebAudio unless processing is on (or export forces capture). A
     // suspended context otherwise silences preview (v0.6.0 report).
-    if (!force && !fx.enabled && !mediaSrcRef.current) return null;
+    if (!force && !fx.enabled && !fx.volumeStabilize && !mediaSrcRef.current) return null;
     if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
     const actx = audioCtxRef.current;
     if (!mediaSrcRef.current) mediaSrcRef.current = actx.createMediaElementSource(v);
@@ -1863,9 +1871,11 @@ export default function App() {
       audioChainRef.current.output.connect(actx.destination);
     }
     try { mediaSrcRef.current.disconnect(); } catch { /* noop */ }
-    if (fx.enabled) mediaSrcRef.current.connect(audioChainRef.current.input);
-    else mediaSrcRef.current.connect(actx.destination);
-    audioChainRef.current.setSettings(fx, normGainDb);
+    mediaSrcRef.current.connect(audioChainRef.current.input);
+    const st = denoiseStatsRef.current;
+    const alignDb = !fx.enabled && !fx.volumeStabilize && st?.measured
+      ? abAlignGainDb(st.before.meanDb, st.after.meanDb) : 0;
+    audioChainRef.current.setSettings(fx, normGainDb, alignDb);
     if (actx.state === 'suspended') actx.resume().catch(() => {});
     return { ctx: actx, chain: audioChainRef.current };
   }
@@ -1914,7 +1924,7 @@ export default function App() {
     if (!filePath) { setNotice(t('exportNeedSourcePath')); return; }
     const start = Math.max(0, Math.min(sourceTime - 1, Math.max(0, source.duration - 15)));
     const dur = Math.min(15, source.duration - start);
-    const fx = { ...audioDraftRef.current, enabled: true, normalize: true,
+    const fx = { ...audioDraftRef.current, enabled: true,
       humNotch: (audioDraftRef.current.humNotch === 50 || audioDraftRef.current.humNotch === 60
         ? audioDraftRef.current.humNotch : 60) as 50 | 60 };
     setDenoiseRendering(true);
@@ -1966,12 +1976,13 @@ export default function App() {
     const after: NoiseStats = {
       noiseDb: Math.max(-90, before.noiseDb + gateDb * 0.8 - dp.afftdnNr * 0.35),
       loudDb: before.loudDb,
-      meanDb: audioDraft.normalize ? audioDraft.targetLoudnessDb : before.meanDb,
+      meanDb: audioDraft.volumeStabilize ? audioDraft.targetLoudnessDb - 3 : before.meanDb,
+      spreadDb: audioDraft.volumeStabilize ? before.spreadDb * 0.55 : before.spreadDb,
     };
     return { before, after, measured: false };
   }
   function applyDenoise() {
-    const applied = { ...audioDraft, enabled: true, normalize: true,
+    const applied = { ...audioDraft, enabled: true,
       humNotch: (audioDraft.humNotch === 50 || audioDraft.humNotch === 60 ? audioDraft.humNotch : 60) as 50 | 60 };
     commit({ ...ed, audioFx: applied });
     setAudioDraft(applied);
@@ -3745,6 +3756,19 @@ export default function App() {
                 noiseDelta: `${delta <= 0 ? '−' : '+'}${Math.abs(delta).toFixed(1)} dB`,
                 loudBefore: f(st.before.loudDb), loudAfter: f(st.after.loudDb),
                 meanBefore: f(st.before.meanDb), meanAfter: f(st.after.meanDb),
+              })}{st.measured ? '' : ` ${t('denoiseStatsEstimate')}`}</p>;
+            })()}
+            <label className="row" style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <input type="checkbox" checked={audioDraft.volumeStabilize}
+                onChange={e => setAudioFx({ volumeStabilize: e.target.checked })} />
+              {t('volumeStabilize')}</label>
+            <p className="muted">{t('volumeStabilizeNote')}</p>
+            {(() => {
+              const st = estimatedDenoiseStats();
+              if (!st || !source) return null;
+              return <p className="muted">{t('volumeSpread', {
+                before: st.before.spreadDb.toFixed(1),
+                after: st.after.spreadDb.toFixed(1),
               })}{st.measured ? '' : ` ${t('denoiseStatsEstimate')}`}</p>;
             })()}
             <div className="draft-box">

@@ -123,7 +123,7 @@ export async function exportVideo(opts: ExportOptions): Promise<ExportResult> {
   }
   const voiceGain = audio.createGain();
   voiceGain.gain.value = 1;
-  if (opts.denoise?.enabled) {
+  if (opts.denoise?.enabled || opts.denoise?.volumeStabilize) {
     const chain = buildDenoiseChain(audio, opts.denoise);
     voiceSource.connect(chain.input);
     chain.output.connect(voiceGain).connect(dest);

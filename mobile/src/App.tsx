@@ -552,7 +552,7 @@ export default function App() {
     <div className="app">
       <header>
         <h1>{t('appName')}</h1>
-        <span className="badge">{t('badge', { version: '0.7.6' })}</span>
+        <span className="badge">{t('badge', { version: '0.7.7' })}</span>
         <label className="lang-switcher" title={t('language')}>🌐
           <select aria-label={t('language')} title={t('language')} value={lang}
             onChange={e => setLang(e.target.value as UiLang)}>
@@ -751,6 +751,12 @@ export default function App() {
               <input type="range" min={0} max={100} step={1} value={denoiseDraft.strength}
                 onChange={e => { setDenoiseDraft(d => ({ ...d, strength: Number(e.target.value) })); setTimeout(ensurePreviewAudio, 0); }} />
             </label>
+            <label className="check">
+              <input type="checkbox" checked={denoiseDraft.volumeStabilize}
+                onChange={e => { setDenoiseDraft(d => ({ ...d, volumeStabilize: e.target.checked })); setTimeout(ensurePreviewAudio, 0); }} />
+              <span>{t('volumeStabilize')}</span>
+            </label>
+            <p className="muted">{t('volumeStabilizeNote')}</p>
             <div className="row">
               <button className={`btn ${abMode === 'original' ? 'primary' : ''}`} onClick={() => setAb('original')}>{t('denoiseABOriginal')}</button>
               <button className={`btn ${abMode === 'processed' ? 'primary' : ''}`} onClick={() => setAb('processed')}>{t('denoiseABProcessed')}</button>

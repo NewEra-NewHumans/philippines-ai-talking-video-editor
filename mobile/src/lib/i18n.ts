@@ -141,6 +141,8 @@ export const STRINGS = {
   denoiseABOriginal: { zh: '原声', en: 'Original', fil: 'Orihinal' },
   denoiseABProcessed: { zh: '处理后', en: 'Processed', fil: 'Naproseso' },
   denoiseApply: { zh: '应用降噪', en: 'Apply denoise', fil: 'Ilapat ang denoise' },
+  volumeStabilize: { zh: '音量稳定（句间音量拉平，默认开）', en: 'Volume stabilize (level sentence loudness, on by default)', fil: 'Volume stabilize (pantayin ang lakas ng bawat pangungusap, naka-on bilang default)' },
+  volumeStabilizeNote: { zh: '剪掉气口后大小声句子拉到接近响度，不再忽高忽低；预览和导出都生效。', en: 'After pause cuts, quiet and loud sentences are leveled to a similar loudness; applies to preview and export.', fil: 'Pagkatapos putulin ang paghinto, pinapantay ang mahina at malakas na pangungusap; gumagana sa preview at export.' },
   denoiseOff: { zh: '关闭已应用的降噪', en: 'Turn off applied denoise', fil: 'Patayin ang nailapat na denoise' },
   denoiseAppliedState: { zh: '✅ 降噪已应用，导出会带上，可撤销。', en: '✅ Denoise applied — included in export, undoable.', fil: '✅ Nailapat ang denoise — kasama sa export, puwedeng i-undo.' },
   exportDiffNote: { zh: '手机导出是实时渲染（耗时≈成片时长，格式取决于设备支持的 WebM/MP4）；桌面版 MP4 是 FFmpeg 快速导出，含强力降噪与字幕烧录。要更快/更强降噪请用桌面版。', en: 'Mobile export renders in real time (takes about the video length; WebM/MP4 depends on device support). Desktop MP4 is a fast FFmpeg export with strong denoise and burned subtitles. Use desktop for speed and stronger denoise.', fil: 'Real-time ang mobile export render (halos kasinghaba ng video; WebM/MP4 depende sa suporta ng device). Mabilis na FFmpeg export ang desktop MP4 na may malakas na denoise at naka-burn na subtitle. Gamitin ang desktop para sa bilis at mas malakas na denoise.' },
