@@ -163,21 +163,22 @@ export default function App() {
   const denoisePreviewRef = useRef<{ url: string; start: number; end: number; active: boolean } | null>(null);
   const denoiseAudioRef = useRef<HTMLAudioElement | null>(null);
   const fadeTimerRef = useRef<number | undefined>(undefined);
-  /** Anti-click fade around a preview jump (v0.7.5): dip volume for
-   *  ~60 ms across the splice instead of stepping between samples. */
+  /** Anti-click fade around a preview jump. v0.7.7: dip to 35% for
+   *  ~50 ms (was 5% / 70 ms = an audible hole at every 气口 cut,
+   *  heard as volume jumping down-up; export uses a 30 ms fade). */
   function fadeJump() {
     const v = videoRef.current; if (!v) return;
     const target = volume;
-    v.volume = Math.min(v.volume, target * 0.05);
-    audioChainRef.current?.setOutputGain(0.05, 0.03);
+    v.volume = Math.min(v.volume, target * 0.35);
+    audioChainRef.current?.setOutputGain(0.35, 0.03);
     const a = denoiseAudioRef.current;
-    if (a && denoisePreviewRef.current?.active) a.volume = target * 0.05;
+    if (a && denoisePreviewRef.current?.active) a.volume = target * 0.35;
     window.clearTimeout(fadeTimerRef.current);
     fadeTimerRef.current = window.setTimeout(() => {
       if (videoRef.current) videoRef.current.volume = target;
       audioChainRef.current?.setOutputGain(1, 0.04);
       if (denoiseAudioRef.current) denoiseAudioRef.current.volume = target;
-    }, 70);
+    }, 50);
   }
   function setRate(r: number) {
     setPlaybackRate(r);
@@ -618,12 +619,16 @@ export default function App() {
     ensureAudioGraph();
     const dp = denoisePreviewRef.current;
     if (dp?.active) {
-      v.muted = true;
       const a = denoiseAudioRef.current;
-      if (a) {
+      const off = v.currentTime - dp.start;
+      if (a && off >= 0 && off < dp.end - dp.start) {
+        v.muted = true;
         a.playbackRate = playbackRate;
-        const off = v.currentTime - dp.start;
-        if (off >= 0 && off < dp.end - dp.start) { a.currentTime = off; a.play().catch(() => {}); }
+        a.currentTime = off; a.play().catch(() => {});
+      } else {
+        // Outside the pre-rendered segment: play the original instead
+        // of muting into silence (v0.7.7; was a volume drop to zero).
+        v.muted = false; v.volume = volume;
       }
     } else { v.muted = false; v.volume = volume; }
     if (audioCtxRef.current?.state === 'suspended') audioCtxRef.current.resume().catch(() => {});
@@ -692,8 +697,11 @@ export default function App() {
     if (dp?.active && denoiseAudioRef.current && !v.paused) {
       const a = denoiseAudioRef.current;
       const off = v.currentTime - dp.start;
-      if (off < 0 || off >= dp.end - dp.start) { a.pause(); }
-      else {
+      if (off < 0 || off >= dp.end - dp.start) {
+        a.pause();
+        if (v.muted) { v.muted = false; v.volume = volume; }
+      } else {
+        if (!v.muted) v.muted = true;
         if (Math.abs(a.currentTime - off) > 0.35) a.currentTime = off;
         if (a.paused) a.play().catch(() => {});
       }

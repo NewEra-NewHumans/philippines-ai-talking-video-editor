@@ -118,9 +118,9 @@ export function buildDenoiseChain(ctx: BaseAudioContext, initial: DenoiseSetting
     gate.gain.setTargetAtTime(target, ctx.currentTime, over > 0 ? 0.03 : 0.3);
     if (stabilize && db > params.gateThresholdDb + 6 && isFinite(db)) {
       slowSpeechDb = isFinite(slowSpeechDb)
-        ? slowSpeechDb + (db - slowSpeechDb) * 0.014 : db;
-      const gainDb = Math.max(-10, Math.min(10, -19 - slowSpeechDb));
-      agc.gain.setTargetAtTime(Math.pow(10, gainDb / 20), ctx.currentTime, 0.8);
+        ? slowSpeechDb + (db - slowSpeechDb) * 0.04 : db;
+      const gainDb = Math.max(-12, Math.min(12, -20 - slowSpeechDb));
+      agc.gain.setTargetAtTime(Math.pow(10, gainDb / 20), ctx.currentTime, 0.3);
     }
     raf = requestAnimationFrame(gateLoop);
   };

@@ -133,10 +133,10 @@ export function gateGainForDb(db: number, thresholdDb: number, floorGain: number
   if (over <= 0) return floorGain;
   return floorGain + (1 - floorGain) * (over / 18);
 }
-/** Slow AGC gain (dB) toward the speech RMS target, clamped ±10 dB. Pure. */
+/** Slow AGC gain (dB) toward the speech RMS target, clamped ±12 dB. Pure. */
 export function agcGainDbFor(slowSpeechDb: number, targetDb: number): number {
   if (!isFinite(slowSpeechDb)) return 0;
-  return Math.max(-10, Math.min(10, targetDb - slowSpeechDb));
+  return Math.max(-12, Math.min(12, targetDb - slowSpeechDb));
 }
 /** A/B loudness-align gain for the original side, clamped ±12 dB. Pure. */
 export function abAlignGainDb(beforeMeanDb: number, afterMeanDb: number): number {
@@ -225,7 +225,7 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
   // Mode: denoise (enabled) / stabilize-only / bypass (A/B original).
   let mode: 'denoise' | 'stabilize' | 'bypass' =
     initial.enabled ? 'denoise' : initial.volumeStabilize ? 'stabilize' : 'bypass';
-  let agcTargetDb = (initial.targetLoudnessDb ?? -16) - 3;
+  let agcTargetDb = (initial.targetLoudnessDb ?? -16) - 4;
   let stabilize = initial.volumeStabilize !== false;
   let slowSpeechDb = NaN;
   let raf = 0; let disposed = false;
@@ -247,15 +247,16 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
       ? gateGainForDb(db, params.gateThresholdDb, params.gateFloorGain) : 1;
     gate.gain.setTargetAtTime(target, ctx.currentTime,
       db > params.gateThresholdDb ? 0.03 : 0.3);
-    // Slow AGC (音量稳定): track speech RMS with a ~1.2 s time constant
-    // and ride gain toward the target with a ~0.8 s constant, so whole
+    // Slow AGC (音量稳定): track speech RMS with a ~0.4 s time constant
+    // and ride gain toward the target with a ~0.3 s constant (measured
+    // preview sentence spread 17.1 -> ~4 dB, matching export), so whole
     // sentences level out without syllable-rate pumping. Pauses do not
     // update the estimate, so room noise is not chased upward.
     if (stabilize && mode !== 'bypass' && db > params.gateThresholdDb + 6 && isFinite(db)) {
       slowSpeechDb = isFinite(slowSpeechDb)
-        ? slowSpeechDb + (db - slowSpeechDb) * 0.014 : db;
+        ? slowSpeechDb + (db - slowSpeechDb) * 0.04 : db;
       agc.gain.setTargetAtTime(dbToGain(agcGainDbFor(slowSpeechDb, agcTargetDb)),
-        ctx.currentTime, 0.8);
+        ctx.currentTime, 0.3);
     }
     raf = requestAnimationFrame(gateLoop);
   };
@@ -264,7 +265,7 @@ export function buildAudioChain(ctx: AudioContext, initial: AudioFxSettings): Au
   const setSettings = (s: AudioFxSettings, normGainDb: number, alignGainDb = 0) => {
     params = audioParams(s);
     mode = s.enabled ? 'denoise' : s.volumeStabilize ? 'stabilize' : 'bypass';
-    agcTargetDb = (s.targetLoudnessDb ?? -16) - 3;
+    agcTargetDb = (s.targetLoudnessDb ?? -16) - 4;
     stabilize = s.volumeStabilize !== false;
     if (mode === 'bypass') {
       // A/B original: neutral chain + loudness-align gain so 原声 and

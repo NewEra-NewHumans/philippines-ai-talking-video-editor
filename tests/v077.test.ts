@@ -93,6 +93,7 @@ describe('v0.7.7 AGC / A-B align / spread measure', () => {
   it('agc gain clamps and targets', () => {
     expect(agcGainDbFor(-29, -19)).toBe(10);
     expect(agcGainDbFor(-9, -19)).toBe(-10);
+    expect(agcGainDbFor(-40, -20)).toBe(12);
     expect(agcGainDbFor(-21, -19)).toBe(2);
     expect(agcGainDbFor(NaN, -19)).toBe(0);
   });
