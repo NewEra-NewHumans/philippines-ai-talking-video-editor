@@ -2,11 +2,13 @@ name: Build releases (Windows + macOS + Android + iOS)
 # Builds desktop 6 packages + Android APK (debug-signed, sideloadable) +
 # iOS unsigned build (compile verification only; needs an Apple Developer
 # account to install) and publishes them to a GitHub Release.
-# Trigger: Actions tab Run workflow (default v0.7.3) or push a v* tag.
+# Trigger: Actions tab Run workflow (default v0.7.7) or push a v* tag.
 # Split publish: Windows/Android publish first, macOS and iOS append to
 # the same Release when ready; a platform with no runner never blocks
-# packages that already built. Publish jobs share one concurrency group
-# so Release creation/uploads are serialized (no create race).
+# packages that already built. Each publish job has its OWN concurrency
+# group (a shared group lets GitHub cancel a waiting publish job when a
+# higher-priority request queues); Release creation is race-tolerant:
+# if create loses the race, wait for the Release to appear, then upload.
 # All actions are pinned to verified full commit SHAs (tag in comment).
 permissions:
   contents: read
@@ -16,7 +18,7 @@ on:
       version:
         description: "Release 版本（格式 vX.Y.Z）"
         required: true
-        default: "v0.7.3"
+        default: "v0.7.7"
         type: string
   push:
     tags: ["v*"]
@@ -69,13 +71,15 @@ jobs:
           > 本版分批发布：Windows / Android 包先到，macOS / iOS 包构建完成后自动补挂到本页。某个平台暂时没看到包，是还在构建，不是取消。
 
           ## 本版更新
-          - 视频拖拽进窗口即可导入
-          - 人声降噪增强：压背景噪声/电流声、增强人声、小声拉响，强度可调、原声/处理后试听、应用后导出真正生效
-          - 气口剪辑与 AI 快速剪辑：调节先预览（剪几段/省几秒），点「应用」才生效，可撤销
-          - 桌面 MP4 导出正式接通（气口剪切+降噪+字幕标题+BGM 进成片）
-          - 抠像边缘精修（羽化/收缩扩张/头发保护）；时间轴音效可删、播放头滑杆可拖动
-          - 移除「爆款口播一键配方」
-          - 软件内自动更新修复：启动自动查本仓库新版并弹窗推送（更新源为本 GitHub 仓库）
+          - **音量稳定（v0.7.7，默认开）**：修复预览播放声音忽高忽低，预览与导出句间音量自动拉平，切口无音量坑；面板显示句间音量差处理前→处理后
+          - **四平台三语（v0.7.6）**：Windows / macOS / Android / iOS 全部简体中文 / English / Tagalog 可切换，含错误提示与更新弹窗，选好语言重启保留
+          - 批量导出 MP4：配方默认 MP4，逐条队列导出、逐条进度、失败可重试（v0.7.5）
+          - 重说删除：识别字幕后检测重复句/说错重来，待删列表勾选确认才删、可撤销（v0.7.5）
+          - 审片预览：播放裁切后效果，0.5–4 倍速、逐段通过/不通过、批量连播（v0.7.5）
+          - 人声降噪增强：压背景噪声/电流声、增强人声，原声/处理后 A/B 试听与导出同一条链，面板显示数值对照（v0.7.5）
+          - 语速语气检测：无字幕自动先识别再测，给推荐气口参数和理由；声音转文字词级时间戳对齐剪辑与字幕（v0.7.5）
+          - 视频拖拽进窗口即可导入；气口调节先预览、点「应用裁切」才生效、可撤销；时间轴滑杆可拖动、音效可删
+          - 软件内自动更新：启动自动查本仓库新版并弹窗推送，确认后下载校验 SHA256（更新源为本 GitHub 仓库）
 
           ## 下载哪个包（共 8 个，分批补齐）
 
@@ -108,6 +112,7 @@ jobs:
           - 突发性背景声（如动物叫）降噪只能大幅减弱，不能保证完全消除
           - Taglish 识别为尽力而为，低置信度字幕标记「需检查」
           - 移动端本地 ASR 待接入；移动端导出为实时渲染
+          - Tagalog（他加禄语）界面未经母语校对
 
           详细说明见仓库 README 与《下载安装说明》。
           EOF
@@ -239,13 +244,15 @@ jobs:
           path: philippines-ai-talking-editor-*-ios-unsigned.zip
 
   # --- Split publish: each platform group publishes as soon as it built.
-  # Shared concurrency group serializes Release create/upload across jobs
-  # and runs; upload --clobber makes re-runs idempotent.
+  # Independent concurrency group per publish job: a shared group caused
+  # GitHub to cancel release-windows-android in run 52962391511
+  # ("higher priority waiting request for release-publish exists").
+  # upload --clobber makes re-runs idempotent.
   release-windows-android:
     needs: [version, windows, android]
     runs-on: ubuntu-latest
     concurrency:
-      group: release-publish
+      group: release-publish-windows-android
       cancel-in-progress: false
     permissions:
       contents: write
@@ -276,14 +283,14 @@ jobs:
           else
             gh release create "$VERSION" "${FILES[@]}" --title "$TITLE" \
               --notes-file dist/notes/release-notes.md --latest \
-              || gh release upload "$VERSION" "${FILES[@]}" --clobber
+              || { for i in 1 2 3 4 5 6; do gh release view "$VERSION" >/dev/null 2>&1 && break; sleep 5; done; gh release upload "$VERSION" "${FILES[@]}" --clobber; }
           fi
           gh release view "$VERSION" --json url --jq .url
   release-macos:
     needs: [version, macos]
     runs-on: ubuntu-latest
     concurrency:
-      group: release-publish
+      group: release-publish-macos
       cancel-in-progress: false
     permissions:
       contents: write
@@ -311,14 +318,14 @@ jobs:
           else
             gh release create "$VERSION" "${FILES[@]}" --title "$TITLE" \
               --notes-file dist/notes/release-notes.md --latest \
-              || gh release upload "$VERSION" "${FILES[@]}" --clobber
+              || { for i in 1 2 3 4 5 6; do gh release view "$VERSION" >/dev/null 2>&1 && break; sleep 5; done; gh release upload "$VERSION" "${FILES[@]}" --clobber; }
           fi
           gh release view "$VERSION" --json url --jq .url
   release-ios:
     needs: [version, ios]
     runs-on: ubuntu-latest
     concurrency:
-      group: release-publish
+      group: release-publish-ios
       cancel-in-progress: false
     permissions:
       contents: write
@@ -346,6 +353,6 @@ jobs:
           else
             gh release create "$VERSION" "${FILES[@]}" --title "$TITLE" \
               --notes-file dist/notes/release-notes.md --latest \
-              || gh release upload "$VERSION" "${FILES[@]}" --clobber
+              || { for i in 1 2 3 4 5 6; do gh release view "$VERSION" >/dev/null 2>&1 && break; sleep 5; done; gh release upload "$VERSION" "${FILES[@]}" --clobber; }
           fi
           gh release view "$VERSION" --json url --jq .url
